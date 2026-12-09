@@ -12,7 +12,17 @@ token, sets the heap limit to `256`, and runs with `NANOLLM_STORAGE=sqlite`.
 default. Left empty, records go to `/data/.nanollm/nanollm.sqlite3`, because
 `scripts/start-railway.sh` sets `HOME` to the volume path. Set the URL (and token)
 to use a remote libSQL/quicSQL database such as Turso instead.
-`deploy.sleepApplication` stays disabled for nanollm.
+
+`deploy.sleepApplication` (Serverless) is enabled for nanollm because Railway's
+free plan rejects deployments that are not serverless ("Free plan deployments
+must be serverless"; the reason only appears in the deployment's
+`meta.configErrors`, not in the build logs). While asleep the gateway runs no
+scheduled jobs and no timer-based subscription token refresh, and the first
+request after idle waits for a cold start. Paid users can turn Serverless off in
+their service settings. The template editor has no Serverless switch: this value
+was set by staging `{"config":{"services":{"<id>":{"deploy":{"sleepApplication":true}}}}}`
+with the internal `templateChangeSetStage` mutation (the same call the editor
+uses to stage edits), then applying it from the editor's change review.
 
 The template no longer includes the private `sqld` (quicSQL) service. Its build
 files remain in `/.railway/quicsql` for deployments that already run it or want

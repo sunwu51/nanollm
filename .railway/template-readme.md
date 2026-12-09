@@ -12,6 +12,7 @@ This template runs one Docker service in US West with one persistent volume moun
 - Generates a unique `NANOLLM_AUTH_TOKEN` for each deployment.
 - Needs a single volume: `/data` holds the gateway configuration, subscription credentials, and the SQLite file for request records and statistics (`/data/.nanollm/nanollm.sqlite3`).
 - Optionally stores records in a remote libSQL/quicSQL database (for example Turso) instead: set `NANOLLM_SQLITE_URL` and, if required, `NANOLLM_SQLITE_AUTH_TOKEN`.
+- Enables Serverless, which Railway's free plan requires. The service sleeps after about 10 minutes without outbound traffic and wakes on the next request; scheduled jobs and timer-based subscription token refresh do not run while it sleeps. Paid users can turn Serverless off in the service settings.
 - Sets the Node.js old-generation heap limit to 256 MiB by default.
 - Enables a public Railway domain and checks `/health` before activating the deployment.
 - Starts with an empty model list, ready to configure through `/admin`.
@@ -37,6 +38,6 @@ A Railway account is needed to deploy this template. The template provisions one
 
 Configure upstream credentials or subscription login in the admin page when adding models.
 
-Configuration, credentials, and the local SQLite records persist across redeploys on the `/data` volume. Setting `NANOLLM_SQLITE_URL` later switches records to the remote database; existing local records are not copied automatically (see the migration section of the project README). To rotate the gateway key after initialization, update `server.auth.token` in the configuration and restart the service; changing the environment variable alone does not overwrite an existing configuration file.
+Configuration, credentials, and the local SQLite records persist across redeploys on the `/data` volume. Setting `NANOLLM_SQLITE_URL` later switches records to the remote database; existing local records are not copied automatically (see the migration section of the project README). To rotate the gateway key, change `NANOLLM_AUTH_TOKEN` in the Variables tab and redeploy; the variable always overrides `server.auth.token` in the configuration file.
 
 [Project documentation](https://github.com/sunwu51/nanollm)

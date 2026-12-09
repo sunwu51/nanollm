@@ -7,7 +7,7 @@
         "region": "us-west2",
         "restartPolicyMaxRetries": 10,
         "restartPolicyType": "ALWAYS",
-        "sleepApplication": false,
+        "sleepApplication": true,
         "startCommand": ""
       },
       "icon": null,
@@ -34,7 +34,7 @@
         },
         "NANOLLM_SQLITE_URL": {
           "defaultValue": "",
-          "description": "Optional remote libSQL/quicSQL URL. Leave empty to store records in /data/.nanollm/nanollm.sqlite3 on the service volume.",
+          "description": "Optional remote libSQL/quicSQL URL, e.g. Turso libsql://<db>-<org>.turso.io. Leave empty to store records in /data/.nanollm/nanollm.sqlite3 on the service volume.",
           "isOptional": true
         },
         "NANOLLM_SQLITE_AUTH_TOKEN": {

@@ -13,7 +13,7 @@ import { getRequestAuthToken, webAuth } from "./src/core/web-auth.js";
 import { getAccessibleModelNames, isScopedToken, listAccessibleModels, resolveInternalModelName, resolveModelAccess } from "./src/core/auth.js";
 import { localize, resolveLang, runWithLang } from "./src/core/i18n.js";
 import { withWebUIAuth } from "./src/pages/login-page.js";
-import { DEFAULT_PORT, getEnabledFallbackMembers, isFallbackGroupDisabled, isModelDisabled, isPublicNameDisabled, parseConfigText, resolveFallbackModels, resolveModel, resolveModelForRequest } from "./src/core/config.js";
+import { AUTH_TOKEN_ENV, DEFAULT_PORT, getEnvAuthToken, getEnabledFallbackMembers, isFallbackGroupDisabled, isModelDisabled, isPublicNameDisabled, parseConfigText, resolveFallbackModels, resolveModel, resolveModelForRequest } from "./src/core/config.js";
 import { ConfigManager, ensureConfigFile, writeFileAtomic } from "./src/core/config-manager.js";
 import { findAvailablePort } from "./src/core/port.js";
 import { shouldSkipRecord } from "./src/core/record-rule.js";
@@ -140,6 +140,9 @@ const sqlitePath = join(homedir(), ".nanollm", "nanollm.sqlite3");
 const sqliteStorage = storageMode === "sqlite" ? await openSqliteStorage(sqlitePath) : undefined;
 const configManager = new ConfigManager(configPath);
 const startupSnapshot = configManager.getActiveSnapshot();
+if (getEnvAuthToken()) {
+  console.warn(`[CONFIG] admin token is read from the ${AUTH_TOKEN_ENV} environment variable; server.auth.token in ${configPath} is ignored`);
+}
 bootstrapSubscriptionProviders(startupSnapshot.effectiveConfig.providers.filter((provider) => provider.provider === "openai-subscription"));
 bootstrapClaudeSubscriptionProviders(startupSnapshot.effectiveConfig.providers);
 // Codex subscription headers report the latest Codex release; sync it now so the first request already does.
