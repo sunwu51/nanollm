@@ -61,6 +61,19 @@ const zh = {
   resetting: "重置中…",
   resetFailed: "窗口重置失败",
   resetRequested: "5 小时窗口已请求重置，请重新查询用量确认结果。",
+  claudeResets: "额度重置",
+  claudeResetUnavailable: "未返回重置次数信息",
+  claudeResetRemaining: "剩余 {n} 次",
+  claudeResetFull: "完整重置",
+  claudeResetFable: "Fable 重置",
+  claudeResetExpires: "到期：{time}",
+  claudeResetUse: "使用重置",
+  claudeResetWait: "当前不可使用（上游未开放使用、未达限制、处于冷却中，或有重置操作待确认）",
+  claudeResetConfirm: "确定使用「{label}」吗？这会消耗 1 次重置。重置范围：{windows}",
+  claudeResetDone: "额度已重置",
+  claudeResetAlreadyUsed: "此操作已处理",
+  claudeResetDeclined: "未执行重置：{result}",
+  claudeResetRetry: "结果未确认，重试同一次操作",
   statusUnknown: "状态未知",
   savingWaitToSignIn: "正在保存配置，请保存完成后再登录。",
   unsavedBeforeSignIn: "页面有未保存的修改，请先保存配置，再登录。登录将使用已保存的供应商代理。",
@@ -178,6 +191,11 @@ const zh = {
   expressionOriginal: "原始 JSON",
   expressionHeaders: "响应头 JSON（可选）",
   expressionOutput: "转换结果",
+  expressionRequestBody: "请求体 JSON",
+  expressionRequestHeaders: "请求头 JSON（可选）",
+  expressionPath: "请求路径",
+  skipWhenMatched: "返回真值：该请求不会写入采样记录",
+  skipWhenNotMatched: "返回假值：该请求会照常写入采样记录",
   expressionRun: "运行",
   expressionRunning: "正在运行…",
   expressionSuccess: "运行成功",
@@ -287,6 +305,19 @@ const MESSAGES: Record<Lang, typeof zh> = {
     resetting: "Resetting…",
     resetFailed: "Window reset failed",
     resetRequested: "Requested a reset of the 5-hour window. Check usage again to confirm.",
+    claudeResets: "Limit resets",
+    claudeResetUnavailable: "Reset credit information was not returned",
+    claudeResetRemaining: "{n} remaining",
+    claudeResetFull: "Full reset",
+    claudeResetFable: "Fable reset",
+    claudeResetExpires: "Expires: {time}",
+    claudeResetUse: "Use reset",
+    claudeResetWait: "Unavailable now (upstream eligibility, limit, cooldown, or an unconfirmed reset)",
+    claudeResetConfirm: "Use ‘{label}’? This consumes 1 reset. Resets: {windows}",
+    claudeResetDone: "Usage limits reset",
+    claudeResetAlreadyUsed: "This operation was already processed",
+    claudeResetDeclined: "Reset was not performed: {result}",
+    claudeResetRetry: "Result unconfirmed; retry the same operation",
     statusUnknown: "Status unknown",
     savingWaitToSignIn: "Saving the config. Sign in after it finishes.",
     unsavedBeforeSignIn: "The page has unsaved changes. Save the config before signing in; sign-in uses the saved provider proxy.",
@@ -404,6 +435,11 @@ const MESSAGES: Record<Lang, typeof zh> = {
     expressionOriginal: "Original JSON",
     expressionHeaders: "Response headers JSON (optional)",
     expressionOutput: "Transformed JSON",
+    expressionRequestBody: "Request body JSON",
+    expressionRequestHeaders: "Request headers JSON (optional)",
+    expressionPath: "Request path",
+    skipWhenMatched: "Truthy: this request would not be recorded",
+    skipWhenNotMatched: "Falsy: this request would be recorded",
     expressionRun: "Run",
     expressionRunning: "Running…",
     expressionSuccess: "Expression completed",
@@ -1474,10 +1510,11 @@ const SCRIPT = /* js */ String.raw`
       function expressionTestWorker() {
         self.onmessage = (event) => {
           try {
-            const { kind, expression, input, headers } = event.data;
+            const { kind, expression, input, headers, path } = event.data;
             const responseMode = kind === "response_expression";
+            const skipMode = kind === "skip_when";
             const headerRecord = {};
-            if (responseMode && headers !== undefined) {
+            if ((responseMode || skipMode) && headers !== undefined) {
               if (!headers || typeof headers !== "object" || Array.isArray(headers)) throw new Error("Headers must be a JSON object with string values");
               const normalized = new Headers();
               for (const [name, value] of Object.entries(headers)) {
@@ -1487,6 +1524,21 @@ const SCRIPT = /* js */ String.raw`
               for (const [name, value] of normalized) Object.defineProperty(headerRecord, name, { value, enumerable: true });
             }
             Object.freeze(headerRecord);
+            if (skipMode) {
+              // Mirrors shouldSkipRecord: case-insensitive headers, frozen shallow body, model from body.model.
+              const body = input && typeof input === "object" && !Array.isArray(input) ? Object.freeze({ ...input }) : input;
+              const requestHeaders = new Proxy(headerRecord, {
+                get: (object, name) => (typeof name === "string" ? object[name.toLowerCase()] : Reflect.get(object, name)),
+                has: (object, name) => (typeof name === "string" ? name.toLowerCase() in object : Reflect.has(object, name)),
+              });
+              const model = typeof body?.model === "string" ? body.model : undefined;
+              const matched = expression.trim()
+                ? new Function("body", "headers", "model", "path", "return (" + expression + "\n);")(body, requestHeaders, model, path)
+                : false;
+              if (matched && typeof matched.then === "function") throw new Error("Expression must return synchronously");
+              self.postMessage({ skip: !!matched });
+              return;
+            }
             const result = expression.trim()
               ? new Function(responseMode ? "response" : "body", "headers", "return (" + expression + "\n);")(input, headerRecord)
               : input;
@@ -1507,6 +1559,7 @@ const SCRIPT = /* js */ String.raw`
 
       function openExpressionTestDialog(model, key) {
         const isResponse = key === "response_expression";
+        const isSkip = key === "skip_when";
         const dialog = document.createElement("dialog");
         dialog.className = "model-test-dialog";
         const body = document.createElement("div");
@@ -1515,16 +1568,16 @@ const SCRIPT = /* js */ String.raw`
         heading.textContent = T.testExpression + " · " + key;
         const note = document.createElement("div");
         note.className = "helper";
-        note.textContent = T.expressionTestNote + (isResponse ? " " + T.responseExpressionHelper : "");
+        note.textContent = T.expressionTestNote + (isResponse ? " " + T.responseExpressionHelper : isSkip ? " " + T.skipWhenHelper : "");
         body.append(heading, note);
 
-        function addInput(labelText, value) {
+        function addInput(labelText, value, singleLine) {
           const field = document.createElement("label");
           field.className = "field";
           const label = document.createElement("span");
           label.textContent = labelText;
-          const input = document.createElement("textarea");
-          input.className = "expression-input";
+          const input = document.createElement(singleLine ? "input" : "textarea");
+          if (!singleLine) input.className = "expression-input";
           input.spellcheck = false;
           input.value = value;
           field.append(label, input);
@@ -1538,10 +1591,15 @@ const SCRIPT = /* js */ String.raw`
           if (field) field.value = expression.value;
           markDirty(true);
         });
-        const input = addInput(T.expressionOriginal, isResponse
+        const input = addInput(isSkip ? T.expressionRequestBody : T.expressionOriginal, isResponse
           ? '{\n  "model": "example",\n  "choices": []\n}'
           : '{\n  "model": "example",\n  "messages": [{ "role": "user", "content": "Hello" }]\n}');
-        const headers = isResponse ? addInput(T.expressionHeaders, "{}") : null;
+        const headers = isResponse
+          ? addInput(T.expressionHeaders, "{}")
+          : isSkip
+            ? addInput(T.expressionRequestHeaders, '{\n  "authorization": "Bearer sk-example"\n}')
+            : null;
+        const pathInput = isSkip ? addInput(T.expressionPath, "/v1/chat/completions", true) : null;
         const status = document.createElement("div");
         status.className = "status";
         status.setAttribute("role", "status");
@@ -1594,6 +1652,11 @@ const SCRIPT = /* js */ String.raw`
               const payload = event.data;
               if (payload.error || payload.sizeError) { fail(payload.error || T.expressionSizeError); return; }
               stopWorker();
+              if (isSkip) {
+                status.className = "status success";
+                status.textContent = payload.skip ? T.skipWhenMatched : T.skipWhenNotMatched;
+                return;
+              }
               output.textContent = payload.output;
               output.hidden = false;
               outputLabel.hidden = false;
@@ -1606,7 +1669,7 @@ const SCRIPT = /* js */ String.raw`
             };
             worker.onmessageerror = () => fail(T.expressionWorkerError);
             timer = setTimeout(() => fail(T.expressionTimeout), 1000);
-            worker.postMessage({ kind: key, expression: expression.value, input: sample, headers: sampleHeaders });
+            worker.postMessage({ kind: key, expression: expression.value, input: sample, headers: sampleHeaders, path: pathInput ? pathInput.value : undefined });
           } catch (error) {
             fail(error.message || String(error));
           }
@@ -1832,7 +1895,7 @@ const SCRIPT = /* js */ String.raw`
                 const text = await response.text();
                 let payload; try { payload = JSON.parse(text); } catch { payload = { error: text.slice(0, 240) }; }
                 if (!response.ok) throw new Error(payload.error || T.usageQueryFailed);
-                if (isClaude) { showClaudeUsageDialog(payload); return; }
+                if (isClaude) { showClaudeUsageDialog(payload, provider.name); return; }
                 const dialog = document.createElement("dialog");
                 const panel = document.createElement("div");
                 panel.style.minWidth = "420px";
@@ -2018,7 +2081,7 @@ const SCRIPT = /* js */ String.raw`
         try { return JSON.parse(text); } catch { return { error: String(text || "").slice(0, 240) }; }
       }
 
-      function showClaudeUsageDialog(payload) {
+      function showClaudeUsageDialog(payload, providerName) {
         const dialog = document.createElement("dialog");
         const panel = document.createElement("div");
         panel.style.minWidth = "420px";
@@ -2054,6 +2117,67 @@ const SCRIPT = /* js */ String.raw`
             : T.extraUsageOff;
           panel.appendChild(row);
         }
+        const resetsHeading = document.createElement("h4"); resetsHeading.textContent = T.claudeResets;
+        panel.appendChild(resetsHeading);
+        const resetBlock = payload.cedar_ember;
+        const grants = Array.isArray(resetBlock?.grants) ? resetBlock.grants.filter((grant) => grant && Number.isInteger(grant.resets_left) && grant.resets_left > 0 && !grant.paused && (!grant.ends_at || Date.parse(grant.ends_at) > Date.now())) : [];
+        const pendingReset = payload.pending_reset;
+        if (pendingReset) {
+          const existing = grants.find((grant) => grant.id === pendingReset.grantId);
+          if (existing) existing.pending = true;
+          else grants.unshift({ id: pendingReset.grantId, resets_left: 0, clears: [], pending: true });
+        }
+        if (grants.length === 0) {
+          const empty = document.createElement("p"); empty.className = "meta";
+          empty.textContent = resetBlock && Array.isArray(resetBlock.grants) ? tr(T.claudeResetRemaining, { n: 0 }) : T.claudeResetUnavailable;
+          panel.appendChild(empty);
+        }
+        grants.forEach((grant) => {
+          const row = document.createElement("div"); row.style.marginBottom = "16px";
+          const clears = Array.isArray(grant.clears) ? grant.clears : [];
+          const label = clears.includes("seven_day") ? T.claudeResetFull : clears.includes("seven_day_overage_included") ? T.claudeResetFable : grant.label || T.claudeResets;
+          const title = document.createElement("p"); title.textContent = label + " · " + tr(T.claudeResetRemaining, { n: grant.resets_left });
+          const detail = document.createElement("p"); detail.className = "meta";
+          const expiry = grant.ends_at ? new Date(grant.ends_at) : null;
+          const windows = clears.map((key) => labels[key] || (key === "seven_day_overage_included" ? T.claudeResetFable : key.replace(/_/g, " "))).join(", ");
+          detail.textContent = windows + (expiry && !Number.isNaN(expiry.getTime()) ? " · " + tr(T.claudeResetExpires, { time: expiry.toLocaleString(T.locale) }) : "");
+          const button = document.createElement("button"); button.type = "button"; button.className = "secondary";
+          button.textContent = grant.pending ? T.claudeResetRetry : T.claudeResetUse;
+          button.disabled = !grant.pending && (grant.redeemable !== true || Boolean(pendingReset));
+          if (button.disabled) button.title = T.claudeResetWait;
+          const feedback = document.createElement("p"); feedback.className = "meta";
+          if (button.disabled) feedback.textContent = T.claudeResetWait;
+          // Keep the confirmation ID across errors and reopened dialogs, including page reloads.
+          const operationKey = "nanollm-claude-reset:" + providerName + ":" + grant.id;
+          button.addEventListener("click", async () => {
+            let requestId = grant.pending ? pendingReset.requestId : localStorage.getItem(operationKey);
+            if (!requestId) {
+              if (!window.confirm(tr(T.claudeResetConfirm, { label, windows }))) return;
+              requestId = crypto.randomUUID();
+              localStorage.setItem(operationKey, requestId);
+            }
+            button.disabled = true; button.textContent = T.resetting;
+            let confirmed = false;
+            try {
+              const response = await fetch("/admin/providers/" + encodeURIComponent(providerName) + "/usage/reset", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ grant_id: grant.id, request_id: requestId }),
+              });
+              const result = readJsonResponse(await response.text());
+              if (!response.ok) throw new Error(result.error || T.resetFailed);
+              confirmed = true;
+              localStorage.removeItem(operationKey);
+              feedback.textContent = result.result === "reset" ? T.claudeResetDone : result.result === "already_used" ? T.claudeResetAlreadyUsed : tr(T.claudeResetDeclined, { result: result.result });
+              const refresh = await fetch("/admin/providers/" + encodeURIComponent(providerName) + "/usage", { cache: "no-store" });
+              const updated = readJsonResponse(await refresh.text());
+              if (!refresh.ok) throw new Error(updated.error || T.usageQueryFailed);
+              window.alert(feedback.textContent); dialog.close(); showClaudeUsageDialog(updated, providerName);
+            } catch (error) {
+              feedback.textContent = error instanceof Error ? error.message : String(error);
+              button.disabled = confirmed; button.textContent = confirmed ? T.claudeResetUse : T.claudeResetRetry;
+            }
+          });
+          row.append(title, detail, button, feedback); panel.appendChild(row);
+        });
         const close = document.createElement("button"); close.type = "button"; close.textContent = T.close; close.addEventListener("click", () => dialog.close());
         panel.appendChild(close); dialog.appendChild(panel); document.body.appendChild(dialog);
         dialog.addEventListener("close", () => dialog.remove(), { once: true });
