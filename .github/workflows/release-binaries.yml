@@ -55,7 +55,7 @@ jobs:
             executable_name: nanollm
             helper_name: nanollm-oauth-transport
             native_dir: linux-x64
-          - runner: macos-14
+          - runner: macos-15
             bundle_name: nanollm-darwin-arm64.tar.gz
             executable_name: nanollm
             helper_name: nanollm-oauth-transport
