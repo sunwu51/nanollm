@@ -652,7 +652,7 @@ HTTP(S)/libSQL 连接在数据库 60 秒内没有成功响应、或上一次请�
 探测成功后立即发送正式请求。批量 SQL 整批探测一次，保持事务和批处理语义。
 正式请求失败不会自动重发，避免已提交但响应丢失时重复累加统计；探测耗尽或正式写入失败会记录错误，
 这不是保证最终送达的持久化任务队列。探测仅在有数据库操作时触发，不会通过后台心跳阻止休眠。
-Railway 模板为 sqld 开启 Serverless，nanollm 保持常驻；查看记录和统计时也可能等待数据库唤醒。
+如果远程数据库会休眠，查看记录和统计时也可能等待它唤醒。
 
 ### 数据迁移
 
@@ -685,7 +685,7 @@ npm run migrate:turso -- \
 
 ### Railway / Docker
 
-Railway 从 Git 仓库部署时会自动使用仓库根目录的 `Dockerfile`。Docker 构建阶段会编译 Linux x64 Rust helper，最终运行镜像只包含 Node.js、nanollm 和编译好的 helper，不需要在运行容器中安装 Rust，也不依赖 GitHub Release 下载。保持启动命令为空即可使用 Dockerfile 中的默认命令；volume 挂载目录设置为 `/data`，配置和订阅登录凭据都会保存在其中。一键部署模板详见 [.railway/README.md](.railway/README.md)。
+Railway 从 Git 仓库部署时会自动使用仓库根目录的 `Dockerfile`。Docker 构建阶段会编译 Linux x64 Rust helper，最终运行镜像只包含 Node.js、nanollm 和编译好的 helper，不需要在运行容器中安装 Rust，也不依赖 GitHub Release 下载。保持启动命令为空即可使用 Dockerfile 中的默认命令；volume 挂载目录设置为 `/data`，配置和订阅登录凭据都会保存在其中。启动脚本使用 `--storage sqlite` 并把 `HOME` 设为 volume 目录，因此不配置 `NANOLLM_SQLITE_URL` 时，记录保存在同一个 volume 的 `/data/.nanollm/nanollm.sqlite3`；配置 `NANOLLM_SQLITE_URL`（需要时再加 `NANOLLM_SQLITE_AUTH_TOKEN`）则改用远程数据库。一键部署模板只包含这一个服务和一个 volume，详见 [.railway/README.md](.railway/README.md)。
 
 ### 优雅停机
 

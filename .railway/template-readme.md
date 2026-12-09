@@ -4,16 +4,14 @@ A lightweight LLM gateway with OpenAI Chat Completions, Responses, Anthropic Mes
 
 ## About Hosting nanollm
 
-This template runs two Docker services in US West: nanollm and a private quicSQL database named sqld. Node.js and the Rust OAuth transport helper are built into the gateway image. Each service has its own persistent volume.
+This template runs one Docker service in US West with one persistent volume mounted at `/data`. Node.js and the Rust OAuth transport helper are built into the gateway image.
 
 ## Why Deploy nanollm on Railway?
 
 - Builds directly from the public nanollm repository using its Dockerfile.
 - Generates a unique `NANOLLM_AUTH_TOKEN` for each deployment.
-- Provisions `/data` for gateway configuration and subscription credentials, and `/var/lib/sqld` for SQLite request records and statistics.
-- Connects the gateway to quicSQL automatically over Railway private networking, with no database password or public database endpoint.
-- Enables Serverless for sqld while keeping nanollm always running. After a quiet minute or a failed request, the gateway retries a read-only wake-up probe before its next HTTP database request; uncertain writes are not replayed. Reading records after inactivity may wait for a cold start.
-- Creates the database automatically on a fresh volume. Both services build from the repository's `dev` branch; sqld watches only `/.railway/quicsql/**`.
+- Needs a single volume: `/data` holds the gateway configuration, subscription credentials, and the SQLite file for request records and statistics (`/data/.nanollm/nanollm.sqlite3`).
+- Optionally stores records in a remote libSQL/quicSQL database (for example Turso) instead: set `NANOLLM_SQLITE_URL` and, if required, `NANOLLM_SQLITE_AUTH_TOKEN`.
 - Sets the Node.js old-generation heap limit to 256 MiB by default.
 - Enables a public Railway domain and checks `/health` before activating the deployment.
 - Starts with an empty model list, ready to configure through `/admin`.
@@ -28,7 +26,7 @@ This template runs two Docker services in US West: nanollm and a private quicSQL
 
 ### Deployment Dependencies
 
-A Railway account is needed to deploy this template. The template provisions two services, a gateway public domain, and two persistent volumes automatically. It generates a gateway access key and configures the private database URL without requiring user input. Both services incur Railway resource charges; the template does not guarantee a free deployment.
+A Railway account is needed to deploy this template. The template provisions one service, a public domain, and one persistent volume automatically, and generates a gateway access key without requiring user input. No database service or external API key is required. The service incurs Railway resource charges; the template does not guarantee a free deployment.
 
 ### After deploying
 
@@ -37,8 +35,8 @@ A Railway account is needed to deploy this template. The template provisions two
 3. Add your providers and models, then save.
 4. Set your API client's base URL to `https://YOUR_DOMAIN/v1` and its API key to the generated token.
 
-No Turso database or external API key is required to start the gateway. Configure upstream credentials or subscription login in the admin page when adding models.
+Configure upstream credentials or subscription login in the admin page when adding models.
 
-Configuration and credentials persist across redeploys on the `/data` volume. To rotate the gateway key after initialization, update `server.auth.token` in the configuration and restart the service; changing the environment variable alone does not overwrite an existing configuration file.
+Configuration, credentials, and the local SQLite records persist across redeploys on the `/data` volume. Setting `NANOLLM_SQLITE_URL` later switches records to the remote database; existing local records are not copied automatically (see the migration section of the project README). To rotate the gateway key after initialization, update `server.auth.token` in the configuration and restart the service; changing the environment variable alone does not overwrite an existing configuration file.
 
 [Project documentation](https://github.com/sunwu51/nanollm)

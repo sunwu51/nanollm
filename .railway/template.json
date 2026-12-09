@@ -1,31 +1,6 @@
 {
   "buckets": {},
   "services": {
-    "7070b7c0-dfe9-4fa8-a177-cad77e1242e2": {
-      "build": {
-        "watchPatterns": [
-          "/.railway/quicsql/**"
-        ]
-      },
-      "deploy": {
-        "healthcheckPath": "/_health",
-        "region": "us-west2",
-        "restartPolicyMaxRetries": 10,
-        "restartPolicyType": "ON_FAILURE",
-        "sleepApplication": true
-      },
-      "name": "sqld",
-      "source": {
-        "branch": "dev",
-        "repo": "sunwu51/nanollm",
-        "rootDirectory": "/.railway/quicsql"
-      },
-      "volumeMounts": {
-        "7070b7c0-dfe9-4fa8-a177-cad77e1242e2": {
-          "mountPath": "/var/lib/sqld"
-        }
-      }
-    },
     "bb36505b-955b-45ef-af1d-d0fef939adbf": {
       "deploy": {
         "healthcheckPath": "/health",
@@ -58,9 +33,14 @@
           "isOptional": false
         },
         "NANOLLM_SQLITE_URL": {
-          "defaultValue": "http://${{sqld.RAILWAY_PRIVATE_DOMAIN}}:8080/app/",
-          "description": "Private quicSQL database; keep the /app/ suffix.",
-          "isOptional": false
+          "defaultValue": "",
+          "description": "Optional remote libSQL/quicSQL URL. Leave empty to store records in /data/.nanollm/nanollm.sqlite3 on the service volume.",
+          "isOptional": true
+        },
+        "NANOLLM_SQLITE_AUTH_TOKEN": {
+          "defaultValue": "",
+          "description": "Optional token for NANOLLM_SQLITE_URL. Leave empty for the local file or an unauthenticated database.",
+          "isOptional": true
         },
         "NANOLLM_STORAGE": {
           "defaultValue": "sqlite"
