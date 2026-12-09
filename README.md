@@ -279,6 +279,7 @@ server:
 
 - An empty or missing `server.auth.token` disables authentication.
 - Changing `server.auth.token` from the admin page writes it back to the file but, like `server.port`, only takes effect after a restart.
+- Like `PORT`, a non-empty `NANOLLM_AUTH_TOKEN` environment variable overrides `server.auth.token`: the file's value is ignored (the file itself is left unchanged) and a `[CONFIG]` warning is logged at startup. Changing the variable and restarting rotates the token, for example on Railway.
 - Once set, every entry except `/health` requires authentication: `/`, `/status`, `/record`, `/admin`, `/jobs`, `/v1/models` and `/v1/*`. To open a single model or fallback group to a client, see [Model and group access tokens](#model-and-group-access-tokens).
 - Authentication only protects access to nanollm. It does not replace `models[*].api_key` and is never forwarded to upstream providers.
 
@@ -657,7 +658,7 @@ The script copies tables, data and indexes, which suits a one-time move into a c
 
 ### Railway / Docker
 
-Railway builds from the repository's root `Dockerfile` automatically. The Docker build compiles the Linux x64 Rust helper, and the final image only contains Node.js, nanollm and the compiled helper, so Rust is not needed at runtime and nothing is downloaded from GitHub Releases. Leave the start command empty to use the Dockerfile default, and mount a volume at `/data`, which holds both the config and subscription login credentials. The start script runs with `--storage sqlite` and sets `HOME` to the volume, so without `NANOLLM_SQLITE_URL` the records are kept in `/data/.nanollm/nanollm.sqlite3` on the same volume; set `NANOLLM_SQLITE_URL` (and `NANOLLM_SQLITE_AUTH_TOKEN` if needed) to use a remote database instead. The one-click template deploys this single service with a single volume and is described in [.railway/README.md](.railway/README.md).
+Railway builds from the repository's root `Dockerfile` automatically. The Docker build compiles the Linux x64 Rust helper, and the final image only contains Node.js, nanollm and the compiled helper, so Rust is not needed at runtime and nothing is downloaded from GitHub Releases. Leave the start command empty to use the Dockerfile default, and mount a volume at `/data`, which holds both the config and subscription login credentials. The start script runs with `--storage sqlite` and sets `HOME` to the volume, so without `NANOLLM_SQLITE_URL` the records are kept in `/data/.nanollm/nanollm.sqlite3` on the same volume; set `NANOLLM_SQLITE_URL` (and `NANOLLM_SQLITE_AUTH_TOKEN` if needed) to use a remote database instead. The one-click template deploys this single service with a single volume and Serverless enabled, which Railway's free plan requires; while the service sleeps, scheduled jobs and timer-based subscription token refresh do not run, and paid users can turn Serverless off in the service settings. It is described in [.railway/README.md](.railway/README.md).
 
 ### Graceful shutdown
 

@@ -7,6 +7,13 @@ export const DEFAULT_PORT = 3000;
 export const DEFAULT_RECORD_MAX_SIZE = 10;
 export const DEFAULT_TTFB_TIMEOUT = 5000;
 export const DEFAULT_OPENAI_IMAGE_TTFB_TIMEOUT = 600000;
+/** When set, this environment variable replaces `server.auth.token` from the config file. */
+export const AUTH_TOKEN_ENV = "NANOLLM_AUTH_TOKEN";
+
+/** The admin token from `NANOLLM_AUTH_TOKEN`, or undefined when it is unset or blank. */
+export function getEnvAuthToken(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return normalizeOptionalString(env[AUTH_TOKEN_ENV]);
+}
 
 export interface ModelConfig {
   name: string;
@@ -289,7 +296,8 @@ export function materializeConfig(document: ParsedConfigDocument, options?: Mate
   const defaultTTFBTimeout = options?.ttfb_timeout ?? normalizeTimeout(document.server?.ttfb_timeout, "server.ttfb_timeout") ?? DEFAULT_TTFB_TIMEOUT;
   const recordMaxSize = options?.recordMaxSize ?? (normalizePositiveInteger(document.record?.max_size, "record.max_size") ?? DEFAULT_RECORD_MAX_SIZE);
   const recordSkipWhen = normalizeRecordRule(document.record?.skip_when);
-  const authToken = normalizeOptionalString(options?.authToken ?? document.server?.auth?.token);
+  // Like PORT, the environment variable wins over the file, so the token can be rotated without editing config.yaml.
+  const authToken = getEnvAuthToken() ?? normalizeOptionalString(options?.authToken ?? document.server?.auth?.token);
   const providers = (document.providers ?? []).map((provider) => {
     const name = String(provider.name || "").trim();
     const proxy = normalizeProxyUrl(provider.proxy, `providers.${name || "<unknown>"}.proxy`);

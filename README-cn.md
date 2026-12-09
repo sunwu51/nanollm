@@ -291,6 +291,7 @@ server:
 
 - `server.auth.token` 为空或不配置时，认证关闭。
 - 运行中，修改 `server.auth.token` 会写回配置文件，但和 `server.port` 一样需要重启进程后才会真正生效。
+- 和 `PORT` 一样，非空的环境变量 `NANOLLM_AUTH_TOKEN` 会覆盖 `server.auth.token`：配置文件中的值不生效（文件本身不会被修改），启动时会打印一条 `[CONFIG]` 警告日志。修改该变量并重启即可更换 token，例如在 Railway 上。
 - 一旦配置，除了 `/health` 以外，其余入口都要求认证，包括 `/`、`/status`、`/record`、`/admin`、`/jobs`、`/v1/models` 和 `/v1/*`。如果只想把某个模型或 fallback 分组开放给客户端，见[模型和分组访问 token](#模型和分组访问-token)。
 - 认证只保护访问 nanollm 本身，不会替代或覆盖 `models[*].api_key`，也不会转发到上游模型供应商。
 
@@ -685,7 +686,7 @@ npm run migrate:turso -- \
 
 ### Railway / Docker
 
-Railway 从 Git 仓库部署时会自动使用仓库根目录的 `Dockerfile`。Docker 构建阶段会编译 Linux x64 Rust helper，最终运行镜像只包含 Node.js、nanollm 和编译好的 helper，不需要在运行容器中安装 Rust，也不依赖 GitHub Release 下载。保持启动命令为空即可使用 Dockerfile 中的默认命令；volume 挂载目录设置为 `/data`，配置和订阅登录凭据都会保存在其中。启动脚本使用 `--storage sqlite` 并把 `HOME` 设为 volume 目录，因此不配置 `NANOLLM_SQLITE_URL` 时，记录保存在同一个 volume 的 `/data/.nanollm/nanollm.sqlite3`；配置 `NANOLLM_SQLITE_URL`（需要时再加 `NANOLLM_SQLITE_AUTH_TOKEN`）则改用远程数据库。一键部署模板只包含这一个服务和一个 volume，详见 [.railway/README.md](.railway/README.md)。
+Railway 从 Git 仓库部署时会自动使用仓库根目录的 `Dockerfile`。Docker 构建阶段会编译 Linux x64 Rust helper，最终运行镜像只包含 Node.js、nanollm 和编译好的 helper，不需要在运行容器中安装 Rust，也不依赖 GitHub Release 下载。保持启动命令为空即可使用 Dockerfile 中的默认命令；volume 挂载目录设置为 `/data`，配置和订阅登录凭据都会保存在其中。启动脚本使用 `--storage sqlite` 并把 `HOME` 设为 volume 目录，因此不配置 `NANOLLM_SQLITE_URL` 时，记录保存在同一个 volume 的 `/data/.nanollm/nanollm.sqlite3`；配置 `NANOLLM_SQLITE_URL`（需要时再加 `NANOLLM_SQLITE_AUTH_TOKEN`）则改用远程数据库。一键部署模板只包含这一个服务和一个 volume，并开启 Serverless（Railway 免费计划要求）；服务休眠期间不会执行定时任务和基于定时器的订阅 token 刷新，付费用户可以在服务设置中关闭 Serverless。详见 [.railway/README.md](.railway/README.md)。
 
 ### 优雅停机
 
