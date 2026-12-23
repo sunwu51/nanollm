@@ -1693,6 +1693,7 @@ export function createUsageCollector(format: StreamFormat) {
   let latestUsage: import("./shared.js").NormalizedUsage | undefined;
   let sawEnd = false;
   let sawError = false;
+  let sawMessageStop = false;
 
   function collect(events: NormalizedStreamEvent[]) {
     for (const event of events) {
@@ -1713,7 +1714,10 @@ export function createUsageCollector(format: StreamFormat) {
     push(sseText: string) {
       for (const { data } of sseParser.push(sseText)) {
         try {
-          collect(parser.parse(JSON.parse(data)));
+          const event = JSON.parse(data);
+          // Anthropic reports usage in message_delta, but the next read can still carry message_stop.
+          if (format === "anthropic" && sawEnd && event?.type === "message_stop") sawMessageStop = true;
+          collect(parser.parse(event));
         } catch {}
       }
     },
@@ -1727,7 +1731,7 @@ export function createUsageCollector(format: StreamFormat) {
       return latestUsage;
     },
     hasCompleted() {
-      return sawEnd && !sawError;
+      return sawEnd && !sawError && (format !== "anthropic" || sawMessageStop);
     },
     hasFailed() {
       return sawError;
