@@ -1095,6 +1095,9 @@ function buildStreamReadable(
   );
 }
 
+/** How long a stream stays open after an upstream error: Responses may send `response.failed` after `error`. */
+const FAILED_STREAM_GRACE_MS = 1000;
+
 /**
  * Manages every upstream SSE stream through one lifecycle: optional protocol
  * conversion, usage collection, recording, cancellation, and Responses item caching.
@@ -1126,6 +1129,7 @@ function buildManagedStream(
   let recordFinalized = false;
   const cachedRequestId = getRequestId();
   let cancelPromise: Promise<void> | undefined;
+  let failureTimer: NodeJS.Timeout | undefined;
 
   function collectItems(sseText: string) {
     if (!itemCollector) return;
@@ -1159,9 +1163,17 @@ function buildManagedStream(
     }
   }
 
+  /** Upstreams normally close after an error. One that does not is cancelled, which ends the read loop like EOF. */
+  function endAfterUpstreamError() {
+    if (failureTimer || !usageCollector.hasFailed()) return;
+    settleFailure();
+    failureTimer = setTimeout(() => void reader.cancel("upstream error received").catch(() => {}), FAILED_STREAM_GRACE_MS);
+  }
+
   function finalizeRecord() {
     if (recordFinalized) return;
     recordFinalized = true;
+    clearTimeout(failureTimer);
     finalizeRecordedRequest({});
   }
 
@@ -1252,6 +1264,7 @@ function buildManagedStream(
             controller.enqueue(value);
           }
           if (closeAfterTerminalEvent(controller)) return;
+          endAfterUpstreamError();
         }
       } catch (error) {
         finished = true;

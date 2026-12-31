@@ -121,23 +121,21 @@ export function runReasoningStreamTests(run: (name: string, fn: () => void) => v
     }
   });
 
-  run("stream parsers report termination at the last protocol event, with a single end event", () => {
+  run("stream parsers emit a single end event, at the last protocol event", () => {
     const [start, delta, stop] = anthropicMessage([]);
     const chatChunk = { id: "chat", model: "m", created: 0, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] };
     const cases = [
-      { parser: new AnthropicStreamParser(), events: [start, delta, stop], endAt: 1, terminatedAt: 2 },
-      { parser: new OpenAIChatStreamParser(), events: [chatChunk, { ...chatChunk, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }], endAt: 1, terminatedAt: 2 },
-      { parser: new ResponsesStreamParser(), events: [{ type: "response.in_progress" }, completed([])], endAt: 1, terminatedAt: 1 },
+      { parser: new AnthropicStreamParser(), events: [start, delta, delta, stop], endAt: 3 },
+      { parser: new OpenAIChatStreamParser(), events: [chatChunk, { ...chatChunk, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }], endAt: 2 },
+      { parser: new ResponsesStreamParser(), events: [{ type: "response.in_progress" }, completed([])], endAt: 1 },
     ];
-    for (const { parser, events, endAt, terminatedAt } of cases) {
-      events.forEach((event, index) => {
-        const ends = parser.parse(event as any).filter((out) => out.type === "end").length;
+    for (const { parser, events, endAt } of cases) {
+      // finish() stands for [DONE] in a Chat stream and for EOF in the others.
+      const steps = [...events.map((event) => () => parser.parse(event as any)), () => parser.finish(), () => parser.finish()];
+      steps.forEach((step, index) => {
+        const ends = step().filter((out) => out.type === "end").length;
         assert.equal(ends, index === endAt ? 1 : 0, `${parser.constructor.name} end at ${index}`);
-        assert.equal(parser.terminated, index >= terminatedAt, `${parser.constructor.name} terminated at ${index}`);
       });
-      // For Chat this stands for [DONE].
-      assert.deepEqual(parser.finish(), []);
-      assert.equal(parser.terminated, true);
     }
   });
 

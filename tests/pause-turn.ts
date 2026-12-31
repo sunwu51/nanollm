@@ -276,6 +276,7 @@ test("truncated message_stop JSON at EOF does not resume the paused turn", async
 for (const format of ["openai-chat", "openai-responses"] as const) {
   for (const terminal of ["eof", "error"] as const) {
     test("a paused " + format + " stream with " + terminal + " does not resume or emit success", async () => {
+      const rejectsAtEof = (read: () => Promise<void>) => terminal === "eof" ? assert.rejects(read, /message_stop/) : read();
       await withMock([[{ type: "text", text: "Searching." }], [{ type: "text", text: "Unexpected success" }]], async (baseURL, requests) => {
         const input = format === "openai-chat"
           ? normalizeOpenAIChatRequest({ model: "claude", messages: [{ role: "user", content: "Who won?" }] })
@@ -285,14 +286,18 @@ for (const format of ["openai-chat", "openai-responses"] as const) {
         const reader = body.getReader();
         const decoder = new TextDecoder();
         let out = "";
-        await assert.rejects(async () => {
+        await rejectsAtEof(async () => {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
             out += converter.push(decoder.decode(value, { stream: true })).join("");
           }
           out += converter.flush().join("");
-        }, terminal === "eof" ? /message_stop/ : /overloaded_error/);
+        });
+        if (terminal === "error") {
+          const last = sseEvents(out).at(-1)!;
+          assert.equal((format === "openai-chat" ? last.error : last.response.error).message, "Overloaded");
+        }
         assert.equal(requests.length, 1);
         assert.doesNotMatch(out, /response\.completed|"finish_reason"\s*:\s*"stop"|Unexpected success|\[DONE\]/);
       }, false, terminal);

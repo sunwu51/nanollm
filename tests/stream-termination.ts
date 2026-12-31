@@ -34,6 +34,12 @@ const COMPLETED: Record<string, string[]> = {
   "openai-chat": [chatChunk({ content: "partial" }), chatChunk({}, "stop"), chatUsage, formatDone()],
 };
 
+/** Streams that fail after the finish reason or usage, when success is announced but not confirmed. */
+const FAILED_LATE: Record<"openai-chat" | "anthropic", string[]> = {
+  "openai-chat": [chatChunk({ content: "partial" }), chatChunk({}, "stop"), chatUsage, ...FAILED["openai-chat"].slice(1)],
+  "anthropic": [...COMPLETED["anthropic"].slice(0, -1), FAILED["anthropic"].at(-1)!],
+};
+
 function events(text: string): Json[] {
   const parser = new SSEParser();
   return [...parser.push(text), ...parser.flush()].map((event) => JSON.parse(event.data));
@@ -70,6 +76,41 @@ test("an upstream error is converted to the target protocol's own error event", 
   }
 });
 
+test("an error after the finish reason or usage is not preceded by a successful end", () => {
+  const cases: [keyof typeof FAILED_LATE, Format, string][] = [
+    ["openai-chat", "openai-responses", "Provider disconnected"],
+    ["openai-chat", "anthropic", "Provider disconnected"],
+    ["anthropic", "openai-chat", "Overloaded"],
+    ["anthropic", "openai-responses", "Overloaded"],
+  ];
+  for (const [from, to, message] of cases) {
+    const converter = createSSEConverter(from, to), collector = createUsageCollector(from);
+    let out = "";
+    for (const chunk of FAILED_LATE[from]) { out += converter.push(chunk).join(""); collector.push(chunk); }
+    assertFailed(to, out + converter.flush().join(""), message);
+    assert.equal(collector.hasFailed(), true);
+    assert.equal(collector.hasCompleted(), false);
+  }
+});
+
+test("several message_delta events produce one end with the cumulative usage", () => {
+  const deltas = [
+    { type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { input_tokens: 7, output_tokens: 2 } },
+    { type: "message_delta", delta: {}, usage: { output_tokens: 5 } },
+  ].map(sse);
+  // With message_stop, and with an upstream that closes without it.
+  for (const tail of [sse({ type: "message_stop" }), ""]) {
+    const text = [...anthropicStart, ...deltas, tail].join("");
+    const responses = createSSEConverter("anthropic", "openai-responses");
+    const ends = events([...responses.push(text), ...responses.flush()].join("")).filter((event) => event.type === "response.completed");
+    assert.equal(ends.length, 1);
+    assert.deepEqual([ends[0].response.usage.input_tokens, ends[0].response.usage.output_tokens], [7, 5]);
+    const chat = createSSEConverter("anthropic", "openai-chat");
+    const reasons = events([...chat.push(text), ...chat.flush()].join("")).map((event) => event.choices[0].finish_reason).filter(Boolean);
+    assert.deepEqual(reasons, ["length"]);
+  }
+});
+
 test("an error without details still ends the stream as failed", () => {
   const converter = createSSEConverter("openai-responses", "openai-chat");
   const out = [...converter.push(responsesStart.join("") + sse({ type: "response.failed", response: { id: "r", status: "failed", error: null } })), ...converter.flush()].join("");
@@ -98,6 +139,10 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
     "chat-no-done": { provider: "openai-chat", chunks: COMPLETED["openai-chat"].slice(0, -1) },
     "claude-error": { provider: "anthropic", chunks: FAILED["anthropic"] },
     "responses-error": { provider: "openai-responses", chunks: FAILED["openai-responses"] },
+    "claude-late-error": { provider: "anthropic", chunks: FAILED_LATE["anthropic"], open: true },
+    "chat-late-error": { provider: "openai-chat", chunks: FAILED_LATE["openai-chat"] },
+    // Both error events of the Responses protocol, in separate writes.
+    "responses-two-errors": { provider: "openai-responses", chunks: [...responsesStart, sse({ type: "error", code: "rate_limit_exceeded", message: "Slow down" }), FAILED["openai-responses"].at(-1)!], open: true },
   };
   const upstream = http.createServer(async (req, res) => {
     let raw = ""; for await (const chunk of req) raw += chunk;
@@ -152,6 +197,11 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
   assertFailed("openai-chat", await stream("responses-error", "openai-chat"), "Slow down");
   assertFailed("openai-responses", await stream("responses-error", "openai-responses"), "Slow down");
 
+  assertFailed("openai-responses", await stream("claude-late-error", "openai-responses"), "Overloaded");
+  assertFailed("openai-responses", await stream("chat-late-error", "openai-responses"), "Provider disconnected");
+  const both = await stream("responses-two-errors", "openai-responses");
+  assert.deepEqual(events(both).map((event) => event.type), ["response.created", "error", "response.failed"]);
+
   const status = await fetch(base + "/status/data").then(r => r.json()) as any;
   const totals = (name: string) => {
     const series = status.models.find((entry: any) => entry.name === name).series as Json[];
@@ -161,4 +211,5 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
   assert.deepEqual(totals("chat-ok"), [2, 2]);
   assert.deepEqual(totals("claude-error"), [3, 0]);
   assert.deepEqual(totals("responses-error"), [2, 0]);
+  for (const name of ["claude-late-error", "chat-late-error", "responses-two-errors"]) assert.deepEqual(totals(name), [1, 0], name);
 });

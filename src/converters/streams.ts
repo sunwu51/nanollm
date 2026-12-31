@@ -45,6 +45,8 @@ export type NormalizedStreamEvent =
   // finishReason "error" means the upstream failed mid-stream; `error` has the details when it sent any.
   | { type: "end"; finishReason: string | null; usage?: import("./shared.js").NormalizedUsage; error?: NormalizedStreamError };
 
+type NormalizedStreamEnd = Extract<NormalizedStreamEvent, { type: "end" }>;
+
 /** `type` is the upstream's own error type or code; emitters map it to one their protocol knows. */
 export type NormalizedStreamError = { type: string; message: string };
 
@@ -143,11 +145,12 @@ export function formatDone(): string {
 
 interface StreamParser {
   /**
-   * The source protocol has sent its last event, so the stream can be closed. This can be later than
-   * the normalized `end` event, which is emitted as soon as the finish reason and usage are known.
+   * A finish the source has announced but not confirmed. The `end` event is emitted once, with the
+   * protocol's last event: until then an error can still follow, and more usage can arrive.
    */
-  readonly terminated: boolean;
+  readonly pendingEnd?: NormalizedStreamEnd;
   parse(event: unknown): NormalizedStreamEvent[];
+  /** No more input: EOF, or [DONE] in a Chat stream. */
   finish(): NormalizedStreamEvent[];
 }
 
@@ -168,13 +171,7 @@ export class OpenAIChatStreamParser implements StreamParser {
   private openContentBlocks = new Set<number>();
   private closedToolCalls = new Set<number>();
   private nextIndex = 0;
-  private pendingFinishReason: string | null = null;
-  private finished = false;
-
-  // The last event is [DONE], which is not JSON: the caller reports it through finish().
-  get terminated() {
-    return this.finished;
-  }
+  pendingEnd?: NormalizedStreamEnd;
 
   private closeOpenBlocks(out: NormalizedStreamEvent[]) {
     for (const idx of this.openContentBlocks) {
@@ -189,18 +186,12 @@ export class OpenAIChatStreamParser implements StreamParser {
     }
   }
 
-  private emitEnd(out: NormalizedStreamEvent[], usage?: ChatCompletionChunk["usage"]) {
-    if (this.ended) return;
-    out.push({
+  private holdEnd(finishReason: string | null, usage?: ChatCompletionChunk["usage"]) {
+    this.pendingEnd = {
       type: "end",
-      finishReason:
-        this.pendingFinishReason === "stop" && this.toolCallMap.size > 0
-          ? "tool_calls"
-          : this.pendingFinishReason ?? (this.toolCallMap.size > 0 ? "tool_calls" : "stop"),
-      usage: normalizeUsage(usage),
-    });
-    this.ended = true;
-    this.pendingFinishReason = null;
+      finishReason: finishReason ?? this.pendingEnd?.finishReason ?? null,
+      usage: usage ? normalizeUsage(usage) : this.pendingEnd?.usage,
+    };
   }
 
   parse(chunk: ChatCompletionChunk): NormalizedStreamEvent[] {
@@ -223,10 +214,7 @@ export class OpenAIChatStreamParser implements StreamParser {
 
     const choice = chunk.choices?.[0];
     if (!choice) {
-      if (chunk.usage && !this.ended) {
-        this.closeOpenBlocks(out);
-        this.emitEnd(out, chunk.usage);
-      }
+      if (chunk.usage) this.holdEnd(null, chunk.usage);
       return out;
     }
 
@@ -289,22 +277,21 @@ export class OpenAIChatStreamParser implements StreamParser {
     }
 
     if (finish_reason != null && !this.ended) {
-      this.pendingFinishReason = finish_reason;
       this.closeOpenBlocks(out);
-      if (chunk.usage) {
-        this.emitEnd(out, chunk.usage);
-      }
+      this.holdEnd(finish_reason, chunk.usage);
     }
 
     return out;
   }
 
   finish(): NormalizedStreamEvent[] {
-    this.finished = true;
     const out: NormalizedStreamEvent[] = [];
-    if (!this.ended && (this.pendingFinishReason != null || this.openContentBlocks.size > 0 || this.toolCallMap.size > 0)) {
+    const hasToolCalls = this.toolCallMap.size > 0;
+    if (!this.ended && (this.pendingEnd || this.openContentBlocks.size > 0 || hasToolCalls)) {
       this.closeOpenBlocks(out);
-      this.emitEnd(out);
+      this.ended = true;
+      const reason = this.pendingEnd?.finishReason ?? "stop";
+      out.push({ type: "end", finishReason: reason === "stop" && hasToolCalls ? "tool_calls" : reason, usage: this.pendingEnd?.usage });
     }
     return out;
   }
@@ -329,10 +316,6 @@ export class ResponsesStreamParser implements StreamParser {
   // web_search_call output index -> normalized block index, and the ones already finished.
   private searchBlocks = new Map<number, number>();
   private finishedSearches = new Set<number>();
-
-  get terminated() {
-    return this.ended;
-  }
 
   parse(event: ResponseStreamEvent): NormalizedStreamEvent[] {
     const out: NormalizedStreamEvent[] = [];
@@ -706,11 +689,9 @@ export class AnthropicStreamParser implements StreamParser {
   private searchIds = new Set<string>();
   private searchBlockIndexes = new Map<string, number>();
   private unresolvedSearches = new Set<string>();
-  private stopped = false;
-
-  get terminated() {
-    return this.stopped;
-  }
+  pendingEnd?: NormalizedStreamEnd;
+  private usage?: Record<string, unknown>;
+  private ended = false;
 
   parse(event: RawMessageStreamEvent): NormalizedStreamEvent[] {
     const out: NormalizedStreamEvent[] = [];
@@ -794,23 +775,24 @@ export class AnthropicStreamParser implements StreamParser {
 
       case "message_delta": {
         this.closeUnresolvedSearches(out);
-        out.push({
+        // There can be several; their usage is cumulative.
+        if (event.usage) this.usage = { ...this.usage, ...event.usage };
+        this.pendingEnd = {
           type: "end",
-          finishReason: event.delta?.stop_reason ?? null,
-          usage: normalizeUsage(event.usage),
-        });
+          finishReason: event.delta?.stop_reason ?? this.pendingEnd?.finishReason ?? null,
+          usage: normalizeUsage(this.usage),
+        };
         break;
       }
 
-      // message_delta already produced the end event; this only marks the stream as over.
       case "message_stop":
-        this.stopped = true;
+        this.emitEnd(out);
         break;
 
       default:
         // Sent instead of the rest of the message; the SDK's event type does not list it.
-        if ((event as { type: string }).type === "error") {
-          this.stopped = true;
+        if ((event as { type: string }).type === "error" && !this.ended) {
+          this.ended = true;
           out.push({ type: "end", finishReason: "error", error: normalizeStreamError((event as { error?: unknown }).error) });
         }
     }
@@ -818,8 +800,17 @@ export class AnthropicStreamParser implements StreamParser {
     return out;
   }
 
+  // An upstream that closes without message_stop still finished once it sent message_delta.
   finish(): NormalizedStreamEvent[] {
-    return [];
+    const out: NormalizedStreamEvent[] = [];
+    this.emitEnd(out);
+    return out;
+  }
+
+  private emitEnd(out: NormalizedStreamEvent[]) {
+    if (!this.pendingEnd || this.ended) return;
+    this.ended = true;
+    out.push(this.pendingEnd);
   }
 
   // A search with no result in this response (its result arrives in the next one).
@@ -1796,13 +1787,13 @@ export function createUsageCollector(format: StreamFormat) {
       return latestUsage;
     },
     hasCompleted() {
-      return sawEnd && !sawError && parser.terminated;
+      return sawEnd && !sawError;
     },
     hasFailed() {
       return sawError;
     },
     getLatestUsage() {
-      return latestUsage;
+      return latestUsage ?? parser.pendingEnd?.usage;
     },
   };
 }

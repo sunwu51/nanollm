@@ -164,12 +164,10 @@ export function continuePausedAnthropicStream(
         switched = true;
         return [];
       }
-      case "error": {
-        if (pendingPause) {
-          throw new Error(`Anthropic pause_turn stream error: ${event.error?.type ?? "unknown_error"}: ${event.error?.message ?? "Upstream error"}`);
-        }
+      case "error":
+        // The turn failed instead of pausing. The converter reports the error to the client.
+        pendingPause = undefined;
         return [formatSSE(event, raw.event)];
-      }
       default:
         return [formatSSE(event, raw.event)];
     }

@@ -207,8 +207,8 @@ Anthropic content blocks that may still error outside `_tool_result` handling in
 
 | Topic | Behavior |
 | --- | --- |
-| End of stream | The gateway closes a stream itself after the upstream protocol's last event: `[DONE]` (Chat), `response.completed` / `response.incomplete` (Responses), `message_stop` (Anthropic). An upstream that never sends it ends at EOF. A successful stream converted to Chat ends with `[DONE]`. |
-| Error after the stream started | An Anthropic `error` event, a Responses `response.failed` or `error` event, or a Chat `{"error": ...}` chunk is converted to the client's own form: Chat `{"error": {message, type}}` without `[DONE]`, Responses `response.failed`, Anthropic `error`. No finish reason is sent, and the request counts as a failure of the model. |
+| End of stream | The gateway closes a stream itself after the upstream protocol's last event: `[DONE]` (Chat), `response.completed` / `response.incomplete` (Responses), `message_stop` (Anthropic). An upstream that never sends it ends at EOF. A converted stream reports success only at that point, because an error can still follow the finish reason or usage. A successful stream converted to Chat ends with `[DONE]`. |
+| Error after the stream started | An Anthropic `error` event, a Responses `response.failed` or `error` event, or a Chat `{"error": ...}` chunk is converted to the client's own form: Chat `{"error": {message, type}}` without `[DONE]`, Responses `response.failed`, Anthropic `error`. No finish reason is sent, and the request counts as a failure of the model. If the upstream keeps the connection open after the error, the gateway closes it about a second later. |
 
 ## Web Search
 
