@@ -106,7 +106,18 @@ export function continuePausedAnthropicStream(
   let segmentEnd = 0;
   let usage: unknown;
   let switched = false;
+  // This round's message_delta. Only message_stop tells whether it finishes the turn or pauses it.
+  let held: { event: Json; sseEvent?: string } | undefined;
   const turn = new TurnAccumulator();
+
+  const isPaused = () => held?.event.delta?.stop_reason === "pause_turn";
+
+  function releaseDelta(): string[] {
+    if (!held) return [];
+    const { event, sseEvent } = held;
+    held = undefined;
+    return [formatSSE(usage === undefined ? event : { ...event, usage: sumUsage(usage, event.usage) }, sseEvent)];
+  }
 
   async function process(raw: { event?: string; data: string }): Promise<string[]> {
     let event: Json;
@@ -125,22 +136,39 @@ export function continuePausedAnthropicStream(
         turn.apply(event);
         return [formatSSE({ ...event, index: event.index + offset }, raw.event)];
       case "message_delta": {
-        if (event.delta?.stop_reason === "pause_turn" && continuations < maxContinuations) {
-          usage = sumUsage(usage, event.usage);
-          offset += segmentEnd;
-          segmentEnd = 0;
-          continuations += 1;
-          const content = turn.content();
-          turn.startSegment();
-          // Only message_stop is left in the paused round.
-          await reader.cancel().catch(() => {});
-          reader = (await resume(content)).getReader();
-          parser = new SSEParser();
-          switched = true;
-          return [];
-        }
-        return [formatSSE(usage === undefined ? event : { ...event, usage: sumUsage(usage, event.usage) }, raw.event)];
+        // A round can send several; within a round usage is cumulative, not additive.
+        const previous = held?.event;
+        held = {
+          sseEvent: raw.event,
+          event: previous ? {
+            ...previous,
+            ...event,
+            delta: { ...previous.delta, ...event.delta, stop_reason: event.delta?.stop_reason ?? previous.delta?.stop_reason ?? null },
+            usage: event.usage == null ? previous.usage : { ...previous.usage, ...event.usage },
+          } : event,
+        };
+        return [];
       }
+      case "message_stop": {
+        // A parsed message_stop at clean EOF is valid under SSEParser.flush() compatibility rules.
+        if (!held || !isPaused() || continuations >= maxContinuations) return [...releaseDelta(), formatSSE(event, raw.event)];
+        usage = sumUsage(usage, held.event.usage);
+        held = undefined;
+        offset += segmentEnd;
+        segmentEnd = 0;
+        continuations += 1;
+        const content = turn.content();
+        turn.startSegment();
+        await reader.cancel().catch(() => {});
+        reader = (await resume(content)).getReader();
+        parser = new SSEParser();
+        switched = true;
+        return [];
+      }
+      case "error":
+        // The turn failed instead of finishing or pausing. The converter reports the error to the client.
+        held = undefined;
+        return [formatSSE(event, raw.event)];
       default:
         return [formatSSE(event, raw.event)];
     }
@@ -163,12 +191,15 @@ export function continuePausedAnthropicStream(
             if (switched) break;
           }
           if (done && !switched) {
+            if (isPaused()) throw new Error("Anthropic pause_turn stream ended before complete message_stop");
+            for (const chunk of releaseDelta()) controller.enqueue(encoder.encode(chunk));
             controller.close();
             return;
           }
           if (enqueued) return;
         }
       } catch (error) {
+        void reader.cancel(error).catch(() => {});
         controller.error(error);
       }
     },

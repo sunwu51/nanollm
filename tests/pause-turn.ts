@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 import { createSSEConverter } from "../src/converters/index.js";
-import { normalizeOpenAIResponsesRequest } from "../src/converters/requests.js";
-import { SSEParser } from "../src/converters/streams.js";
+import { normalizeOpenAIChatRequest, normalizeOpenAIResponsesRequest } from "../src/converters/requests.js";
+import { formatSSE, SSEParser } from "../src/converters/streams.js";
 import { forwardRequest, forwardStreamRequest } from "../src/proxy/proxy.js";
 import { continuePausedAnthropicStream, mergePausedResponses, sumUsage } from "../src/proxy/pause-turn.js";
 
@@ -17,7 +17,9 @@ const SEARCH_RESULT = {
 };
 
 /** Rounds the mock upstream answers in order; each is a full message, or an SSE stream when the request asks for one. */
-function mockRounds(rounds: Json[][], usage = { input_tokens: 10, output_tokens: 4 }, pauseLast = false) {
+type PauseTerminal = "stop" | "eof" | "error";
+
+function mockRounds(rounds: Json[][], usage = { input_tokens: 10, output_tokens: 4 }, pauseLast = false, pauseTerminal: PauseTerminal = "stop") {
   const requests: Json[] = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
@@ -49,14 +51,16 @@ function mockRounds(rounds: Json[][], usage = { input_tokens: 10, output_tokens:
       send({ type: "content_block_stop", index });
     });
     send({ type: "message_delta", delta: { stop_reason: message.stop_reason }, usage: { output_tokens: usage.output_tokens } });
-    send({ type: "message_stop" });
+    if (!last && pauseTerminal !== "stop") send({ type: "message_delta", delta: {}, usage: { output_tokens: usage.output_tokens + 1 } });
+    if (last || pauseTerminal === "stop") send({ type: "message_stop" });
+    else if (pauseTerminal === "error") send({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
     res.end();
   });
   return { server, requests };
 }
 
-async function withMock(rounds: Json[][], fn: (baseURL: string, requests: Json[]) => Promise<void>, pauseLast = false) {
-  const { server, requests } = mockRounds(rounds, undefined, pauseLast);
+async function withMock(rounds: Json[][], fn: (baseURL: string, requests: Json[]) => Promise<void>, pauseLast = false, pauseTerminal: PauseTerminal = "stop") {
+  const { server, requests } = mockRounds(rounds, undefined, pauseLast, pauseTerminal);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   try {
     await fn(`http://127.0.0.1:${(server.address() as { port: number }).port}`, requests);
@@ -200,6 +204,7 @@ test("a failing continuation errors the stream instead of ending it as finished"
       const encoder = new TextEncoder();
       controller.enqueue(encoder.encode(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m", usage: {} } })}\n\n`));
       controller.enqueue(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { output_tokens: 1 } })}\n\n`));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_stop" }, "message_stop")));
       controller.close();
     },
   });
@@ -207,4 +212,211 @@ test("a failing continuation errors the stream instead of ending it as finished"
     throw new Error("resume failed");
   });
   await assert.rejects(readText(stream), /resume failed/);
+});
+
+// Force the terminal frame into separate reads: the source is not allowed to prefetch.
+test("a paused stream waits for the complete message_stop frame before resuming", async () => {
+  const encoder = new TextEncoder();
+  const event = (data: Json) => formatSSE(data, data.type);
+  const stop = event({ type: "message_stop" });
+  let terminalRead = false;
+  let cancelled = false;
+  let reads = 0;
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(event({ type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { output_tokens: 4 } })));
+    },
+    pull(controller) {
+      if (++reads === 1) {
+        controller.enqueue(encoder.encode(stop.slice(0, -1)));
+      } else {
+        terminalRead = true;
+        controller.enqueue(encoder.encode(stop.slice(-1)));
+        // Leave the upstream open. Completion must not depend on EOF.
+      }
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  let resumed = 0;
+  const stream = continuePausedAnthropicStream(first, async () => {
+    assert.ok(terminalRead, "must not resume before reading the entire terminal frame");
+    resumed++;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }) + stop));
+        controller.close();
+      },
+    });
+  });
+  const events = sseEvents(await readText(stream));
+  assert.equal(resumed, 1);
+  assert.equal(cancelled, true);
+  assert.deepEqual(events.map(e => e.type), ["message_delta", "message_stop"]);
+  assert.equal(events[0].usage.output_tokens, 9);
+});
+
+test("truncated message_stop JSON at EOF does not resume the paused turn", async () => {
+  const encoder = new TextEncoder();
+  let resumed = 0;
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_stop" }).trimEnd().slice(0, -1)));
+      controller.close();
+    },
+  });
+  const stream = continuePausedAnthropicStream(first, async () => {
+    resumed++;
+    throw new Error("unexpected continuation");
+  });
+  await assert.rejects(readText(stream), /message_stop/);
+  assert.equal(resumed, 0);
+});
+
+for (const format of ["openai-chat", "openai-responses"] as const) {
+  for (const terminal of ["eof", "error"] as const) {
+    test("a paused " + format + " stream with " + terminal + " does not resume or emit success", async () => {
+      const rejectsAtEof = (read: () => Promise<void>) => terminal === "eof" ? assert.rejects(read, /message_stop/) : read();
+      await withMock([[{ type: "text", text: "Searching." }], [{ type: "text", text: "Unexpected success" }]], async (baseURL, requests) => {
+        const input = format === "openai-chat"
+          ? normalizeOpenAIChatRequest({ model: "claude", messages: [{ role: "user", content: "Who won?" }] })
+          : request();
+        const { body } = await forwardStreamRequest(config(baseURL), input);
+        const converter = createSSEConverter("anthropic", format);
+        const reader = body.getReader();
+        const decoder = new TextDecoder();
+        let out = "";
+        await rejectsAtEof(async () => {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            out += converter.push(decoder.decode(value, { stream: true })).join("");
+          }
+          out += converter.flush().join("");
+        });
+        if (terminal === "error") {
+          const last = sseEvents(out).at(-1)!;
+          assert.equal((format === "openai-chat" ? last.error : last.response.error).message, "Overloaded");
+        }
+        assert.equal(requests.length, 1);
+        assert.doesNotMatch(out, /response\.completed|"finish_reason"\s*:\s*"stop"|Unexpected success|\[DONE\]/);
+      }, false, terminal);
+    });
+  }
+}
+
+test("an incomplete pause still fails with the continuation limit reached", async () => {
+  const encoder = new TextEncoder();
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" } })));
+      controller.close();
+    },
+  });
+  const stream = continuePausedAnthropicStream(first, async () => {
+    assert.fail("must not resume at the continuation limit");
+  }, 0);
+  await assert.rejects(readText(stream), /message_stop/);
+});
+
+test("a completed pause at the continuation limit preserves its final events", async () => {
+  const encoder = new TextEncoder();
+  const pause = { type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { output_tokens: 3 } };
+  const stop = { type: "message_stop" };
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(formatSSE(pause) + formatSSE(stop)));
+      controller.close();
+    },
+  });
+  const stream = continuePausedAnthropicStream(first, async () => {
+    assert.fail("must not resume at the continuation limit");
+  }, 0);
+  assert.deepEqual(sseEvents(await readText(stream)), [pause, stop]);
+});
+
+test("usage-only deltas during a pending pause are held and update cumulative usage", async () => {
+  const encoder = new TextEncoder();
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { input_tokens: 10, output_tokens: 4 } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: {}, usage: { output_tokens: 6 } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: null }, usage: { output_tokens: 8 } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_stop" })));
+      controller.close();
+    },
+  });
+  let resumed = 0;
+  const stream = continuePausedAnthropicStream(first, async () => {
+    resumed++;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 12, output_tokens: 5 } }) + formatSSE({ type: "message_stop" })));
+        controller.close();
+      },
+    });
+  });
+  const events = sseEvents(await readText(stream));
+  assert.equal(resumed, 1);
+  assert.deepEqual(events, [
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 22, output_tokens: 13 } },
+    { type: "message_stop" },
+  ]);
+});
+
+test("a complete message_stop JSON at clean EOF is accepted without the final blank line", async () => {
+  const encoder = new TextEncoder();
+  const pause = formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { output_tokens: 4 } });
+  const stop = formatSSE({ type: "message_stop" });
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(pause + stop.slice(0, -1)));
+      controller.close();
+    },
+  });
+  let resumed = 0;
+  const stream = continuePausedAnthropicStream(first, async () => {
+    resumed++;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }) + stop));
+        controller.close();
+      },
+    });
+  });
+  assert.deepEqual(sseEvents(await readText(stream)), [
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 9 } },
+    { type: "message_stop" },
+  ]);
+  assert.equal(resumed, 1);
+});
+
+test("usage counts every message_delta of every round once, wherever the pause reason is", async () => {
+  const encoder = new TextEncoder();
+  const delta = (stop_reason: string | undefined, usage: Json) => ({ type: "message_delta", delta: stop_reason ? { stop_reason } : {}, usage });
+  const source = (events: Json[]) => new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const event of [{ type: "message_start", message: { id: "m", model: "claude", usage: {} } }, ...events]) controller.enqueue(encoder.encode(formatSSE(event, event.type)));
+      controller.close();
+    },
+  });
+  const stop = { type: "message_stop" };
+  const paused = [delta(undefined, { input_tokens: 10, output_tokens: 3 }), delta("pause_turn", { output_tokens: 4 }), stop];
+  const finals = {
+    "one delta": [delta("end_turn", { input_tokens: 12, output_tokens: 5 }), stop],
+    "usage first": [delta(undefined, { input_tokens: 12, output_tokens: 2 }), delta("end_turn", { output_tokens: 5 }), stop],
+    "usage last": [delta("end_turn", { input_tokens: 12, output_tokens: 2 }), delta(undefined, { output_tokens: 5 }), stop],
+    "no message_stop": [delta(undefined, { input_tokens: 12, output_tokens: 2 }), delta("end_turn", { output_tokens: 5 })],
+  };
+  for (const [label, final] of Object.entries(finals)) {
+    const text = await readText(continuePausedAnthropicStream(source(paused), async () => source(final)));
+    for (const format of ["openai-chat", "openai-responses"] as const) {
+      const converter = createSSEConverter("anthropic", format);
+      const events = sseEvents([...converter.push(text), ...converter.flush()].join("").replace("data: [DONE]\n\n", ""));
+      const usages = events.map((event) => event.usage ?? event.response?.usage).filter(Boolean);
+      assert.equal(usages.length, 1, `${label}, ${format}`);
+      const { prompt_tokens, completion_tokens, input_tokens = prompt_tokens, output_tokens = completion_tokens, total_tokens } = usages[0];
+      assert.deepEqual([input_tokens, output_tokens, total_tokens], [22, 9, 31], `${label}, ${format}`);
+    }
+  }
 });
