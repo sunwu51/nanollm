@@ -1122,7 +1122,7 @@ function buildManagedStream(
   const started = Date.now();
   let cancelled = false;
   let finished = false;
-  let successRecorded = false;
+  let outcomeRecorded = false;
   let recordFinalized = false;
   const cachedRequestId = getRequestId();
   let cancelPromise: Promise<void> | undefined;
@@ -1140,9 +1140,23 @@ function buildManagedStream(
   }
 
   function settleSuccess(usage?: import("./src/converters/shared.js").NormalizedUsage) {
-    if (successRecorded) return;
-    successRecorded = true;
+    if (outcomeRecorded) return;
+    outcomeRecorded = true;
     const totalDuration = Date.now() - timing.startedAt; const streamDuration = totalDuration - timing.ttfbMs; recordModelSuccess(modelName, totalDuration, timing.ttfbMs, usage, timing.startedAt, streamDuration);
+  }
+
+  function settleFailure() {
+    if (outcomeRecorded) return;
+    outcomeRecorded = true;
+    recordModelFailure(modelName, Date.now() - timing.startedAt, timing.startedAt);
+  }
+
+  function forwardConverted(controller: ReadableStreamDefaultController<Uint8Array>, chunks: string[]) {
+    for (const chunk of chunks) {
+      collectItems(chunk);
+      appendRecordedClientResponseBody({ chunk });
+      controller.enqueue(encoder.encode(chunk));
+    }
   }
 
   function finalizeRecord() {
@@ -1154,6 +1168,8 @@ function buildManagedStream(
   function closeAfterTerminalEvent(controller: ReadableStreamDefaultController<Uint8Array>): boolean {
     if (!usageCollector.hasCompleted()) return false;
     finished = true;
+    // What the converter holds back until the end, such as [DONE] for Chat clients.
+    if (options.converter) forwardConverted(controller, options.converter.flush());
     if (options.cacheResponseItems) cacheResponseItems(outputItems);
     settleSuccess(usageCollector.getLatestUsage());
     finalizeRecord();
@@ -1173,6 +1189,8 @@ function buildManagedStream(
       finalizeRecord();
       console.log(withRequestId(`[HTTP STREAM END] path=${path} duration=${Date.now() - started}ms (client closed after completion)`, cachedRequestId));
     } else {
+      // Clients often disconnect as soon as they read an error event.
+      if (usageCollector.hasFailed()) settleFailure();
       finalizeRecord();
       console.warn(withRequestId(`[HTTP STREAM CANCEL] path=${path} duration=${Date.now() - started}ms`, cachedRequestId));
     }
@@ -1193,14 +1211,7 @@ function buildManagedStream(
           if (done) {
             finished = true;
             if (cancelled) return;
-            if (options.converter) {
-              for (const chunk of options.converter.flush()) {
-                const outboundText = typeof chunk === "string" ? chunk : decoder.decode(chunk);
-                collectItems(outboundText);
-                appendRecordedClientResponseBody({ chunk: outboundText });
-                controller.enqueue(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
-              }
-            }
+            if (options.converter) forwardConverted(controller, options.converter.flush());
             if (itemCollector) {
               for (const { data } of itemCollector.flush()) {
                 try {
@@ -1212,10 +1223,16 @@ function buildManagedStream(
               }
             }
             if (options.cacheResponseItems) cacheResponseItems(outputItems);
-            if (usageCollector.hasFailed()) {
-              throw new Error("Upstream stream reported an error");
-            }
             const usage = usageCollector.finish();
+            if (usageCollector.hasFailed()) {
+              // The client already has the error event in its own protocol. Erroring the stream here
+              // could discard that event before it is sent, so it closes normally.
+              settleFailure();
+              finalizeRecord();
+              console.error(orange(withRequestId(`[HTTP STREAM ERROR] path=${path} duration=${Date.now() - started}ms (upstream reported an error)`)));
+              controller.close();
+              return;
+            }
             settleSuccess(usage);
             finalizeRecord();
             console.log(withRequestId(`[HTTP STREAM END] path=${path} duration=${Date.now() - started}ms`));
@@ -1226,16 +1243,10 @@ function buildManagedStream(
           const text = decoder.decode(value, { stream: true });
           appendRecordedAttemptResponseBody({ index: attemptIndex, chunk: text });
           usageCollector.push(text);
+          if (cancelled) return;
           if (options.converter) {
-            for (const chunk of options.converter.push(text)) {
-              if (cancelled) return;
-              const outboundText = typeof chunk === "string" ? chunk : decoder.decode(chunk);
-              collectItems(outboundText);
-              appendRecordedClientResponseBody({ chunk: outboundText });
-              controller.enqueue(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
-            }
+            forwardConverted(controller, options.converter.push(text));
           } else {
-            if (cancelled) return;
             collectItems(text);
             appendRecordedClientResponseBody({ chunk: text });
             controller.enqueue(value);
@@ -1256,7 +1267,7 @@ function buildManagedStream(
           }
           return;
         }
-        recordModelFailure(modelName, Date.now() - timing.startedAt, timing.startedAt);
+        settleFailure();
         finalizeRecord();
         console.error(orange(withRequestId(`[HTTP STREAM ERROR] path=${path} duration=${Date.now() - started}ms`)), error);
         controller.error(error);

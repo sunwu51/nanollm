@@ -126,7 +126,7 @@ export function runReasoningStreamTests(run: (name: string, fn: () => void) => v
     const chatChunk = { id: "chat", model: "m", created: 0, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] };
     const cases = [
       { parser: new AnthropicStreamParser(), events: [start, delta, stop], endAt: 1, terminatedAt: 2 },
-      { parser: new OpenAIChatStreamParser(), events: [chatChunk, { ...chatChunk, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }], endAt: 1, terminatedAt: 1 },
+      { parser: new OpenAIChatStreamParser(), events: [chatChunk, { ...chatChunk, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }], endAt: 1, terminatedAt: 2 },
       { parser: new ResponsesStreamParser(), events: [{ type: "response.in_progress" }, completed([])], endAt: 1, terminatedAt: 1 },
     ];
     for (const { parser, events, endAt, terminatedAt } of cases) {
@@ -135,6 +135,9 @@ export function runReasoningStreamTests(run: (name: string, fn: () => void) => v
         assert.equal(ends, index === endAt ? 1 : 0, `${parser.constructor.name} end at ${index}`);
         assert.equal(parser.terminated, index >= terminatedAt, `${parser.constructor.name} terminated at ${index}`);
       });
+      // For Chat this stands for [DONE].
+      assert.deepEqual(parser.finish(), []);
+      assert.equal(parser.terminated, true);
     }
   });
 

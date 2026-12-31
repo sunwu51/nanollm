@@ -42,7 +42,11 @@ export type NormalizedStreamEvent =
   | { type: "web_search_done"; index: number; search: import("./shared.js").NormalizedWebSearch }
   // A web citation on the text block `index` (a range when the source gives one).
   | { type: "citation"; index: number; citation: import("./shared.js").NormalizedCitation }
-  | { type: "end"; finishReason: string | null; usage?: import("./shared.js").NormalizedUsage };
+  // finishReason "error" means the upstream failed mid-stream; `error` has the details when it sent any.
+  | { type: "end"; finishReason: string | null; usage?: import("./shared.js").NormalizedUsage; error?: NormalizedStreamError };
+
+/** `type` is the upstream's own error type or code; emitters map it to one their protocol knows. */
+export type NormalizedStreamError = { type: string; message: string };
 
 type ParsedSSE = { event?: string; data: string };
 
@@ -52,6 +56,8 @@ type ChatDelta = ChatCompletionChunk["choices"][number]["delta"] & {
   reasoning_content?: string;
 };
 type ChatFinishReason = ChatCompletionChunk["choices"][number]["finish_reason"];
+/** How OpenAI-compatible servers report a failure after the stream has started; OpenAI SDKs throw on it. */
+type ChatStreamError = { error: { message: string; type: string; param: null; code: null } };
 
 // ─── SSE Utilities ───────────────────────────────────────────────────────────
 
@@ -163,10 +169,11 @@ export class OpenAIChatStreamParser implements StreamParser {
   private closedToolCalls = new Set<number>();
   private nextIndex = 0;
   private pendingFinishReason: string | null = null;
+  private finished = false;
 
-  // SSEParser drops [DONE] before it gets here, so the usage chunk counts as the last event.
+  // The last event is [DONE], which is not JSON: the caller reports it through finish().
   get terminated() {
-    return this.ended;
+    return this.finished;
   }
 
   private closeOpenBlocks(out: NormalizedStreamEvent[]) {
@@ -198,6 +205,16 @@ export class OpenAIChatStreamParser implements StreamParser {
 
   parse(chunk: ChatCompletionChunk): NormalizedStreamEvent[] {
     const out: NormalizedStreamEvent[] = [];
+
+    const error = (chunk as { error?: unknown }).error;
+    if (error) {
+      if (!this.ended) {
+        this.closeOpenBlocks(out);
+        this.ended = true;
+        out.push({ type: "end", finishReason: "error", error: normalizeStreamError(error) });
+      }
+      return out;
+    }
 
     if (!this.started) {
       out.push({ type: "start", id: chunk.id, model: chunk.model, createdAt: chunk.created });
@@ -283,6 +300,7 @@ export class OpenAIChatStreamParser implements StreamParser {
   }
 
   finish(): NormalizedStreamEvent[] {
+    this.finished = true;
     const out: NormalizedStreamEvent[] = [];
     if (!this.ended && (this.pendingFinishReason != null || this.openContentBlocks.size > 0 || this.toolCallMap.size > 0)) {
       this.closeOpenBlocks(out);
@@ -506,14 +524,15 @@ export class ResponsesStreamParser implements StreamParser {
       case "response.failed": {
         this.finishResponseReasoning(out, event.response);
         this.ended = true;
-        out.push({ type: "end", finishReason: "error" });
+        out.push({ type: "end", finishReason: "error", error: normalizeStreamError(event.response?.error) });
         break;
       }
 
       case "error": {
         this.closeThinkingBlocks(out);
         this.ended = true;
-        out.push({ type: "end", finishReason: "error" });
+        // The documented event is flat; some providers nest the details under `error`.
+        out.push({ type: "end", finishReason: "error", error: normalizeStreamError((event as { error?: unknown }).error ?? { code: event.code, message: event.message }) });
         break;
       }
     }
@@ -787,6 +806,13 @@ export class AnthropicStreamParser implements StreamParser {
       case "message_stop":
         this.stopped = true;
         break;
+
+      default:
+        // Sent instead of the rest of the message; the SDK's event type does not list it.
+        if ((event as { type: string }).type === "error") {
+          this.stopped = true;
+          out.push({ type: "end", finishReason: "error", error: normalizeStreamError((event as { error?: unknown }).error) });
+        }
     }
 
     return out;
@@ -855,8 +881,8 @@ export class OpenAIChatStreamEmitter implements StreamEmitter {
     };
   }
 
-  emit(event: NormalizedStreamEvent): ChatCompletionChunk[] {
-    const out: ChatCompletionChunk[] = [];
+  emit(event: NormalizedStreamEvent): (ChatCompletionChunk | ChatStreamError)[] {
+    const out: (ChatCompletionChunk | ChatStreamError)[] = [];
 
     switch (event.type) {
       case "start":
@@ -912,6 +938,11 @@ export class OpenAIChatStreamEmitter implements StreamEmitter {
       }
 
       case "end":
+        if (event.finishReason === "error") {
+          const { type, message } = event.error ?? normalizeStreamError(undefined);
+          out.push({ error: { message, type, param: null, code: null } });
+          break;
+        }
         out.push(this.chunk({}, normalizeChatFinishReason(event.finishReason), event.usage));
         break;
     }
@@ -1249,7 +1280,13 @@ export class ResponsesStreamEmitter implements StreamEmitter {
 
       case "end": {
         this.closeMessage(out);
-        const status = event.finishReason === "error" ? "failed" : event.finishReason === "length" ? "incomplete" : "completed";
+        if (event.finishReason === "error") {
+          const { type, message } = event.error ?? normalizeStreamError(undefined);
+          const error = { code: /rate_limit/.test(type) ? "rate_limit_exceeded" : "server_error", message };
+          out.push({ type: "response.failed", response: { ...this.buildResponseShell("failed", event.usage), error }, sequence_number: this.nextSeq() });
+          break;
+        }
+        const status = event.finishReason === "length" ? "incomplete" : "completed";
         out.push({ type: "response.completed", response: this.buildResponseShell(status, event.usage), sequence_number: this.nextSeq() });
         break;
       }
@@ -1510,6 +1547,11 @@ export class AnthropicStreamEmitter implements StreamEmitter {
       }
 
       case "end": {
+        if (event.finishReason === "error") {
+          const { type, message } = event.error ?? normalizeStreamError(undefined);
+          out.push({ type: "error", error: { type: /rate_limit/.test(type) ? "rate_limit_error" : /overloaded/.test(type) ? "overloaded_error" : "api_error", message } });
+          break;
+        }
         out.push({
           type: "message_delta",
           delta: { stop_reason: normalizeAnthropicStopReason(event.finishReason), stop_sequence: null, container: null },
@@ -1575,6 +1617,8 @@ function createEmitter(format: StreamFormat): StreamEmitter {
  * ```
  */
 export class StreamConverter {
+  /** The upstream reported an error, which was emitted in the target format. */
+  failed = false;
   private parser: StreamParser;
   private emitter: StreamEmitter;
 
@@ -1587,20 +1631,19 @@ export class StreamConverter {
   }
 
   push(event: unknown): unknown[] {
-    const normalized = this.parser.parse(event);
-    const output: unknown[] = [];
-    for (const ne of normalized) {
-      output.push(...this.emitter.emit(ne));
-    }
-    return output;
+    return this.emit(this.parser.parse(event));
   }
 
   flush(): unknown[] {
+    return [...this.emit(this.parser.finish()), ...this.emitter.finish()];
+  }
+
+  private emit(events: NormalizedStreamEvent[]): unknown[] {
     const output: unknown[] = [];
-    for (const ne of this.parser.finish()) {
-      output.push(...this.emitter.emit(ne));
+    for (const event of events) {
+      if (event.type === "end" && event.finishReason === "error") this.failed = true;
+      output.push(...this.emitter.emit(event));
     }
-    output.push(...this.emitter.finish());
     return output;
   }
 }
@@ -1659,7 +1702,8 @@ export class SSEStreamConverter {
     for (const result of this.converter.flush()) {
       output.push(formatSSE(result, this.getEventName(result)));
     }
-    if (this.toFormat === "openai-chat") {
+    // [DONE] marks a finished response, so it does not follow an error.
+    if (this.toFormat === "openai-chat" && !this.converter.failed) {
       output.push(formatDone());
     }
     return output;
@@ -1712,7 +1756,7 @@ export function createSSEConverter(from: StreamFormat, to: StreamFormat): SSEStr
 }
 
 export function createUsageCollector(format: StreamFormat) {
-  const sseParser = new SSEParser();
+  const sseParser = new SSEParser(true);
   const parser = createParser(format);
   let latestUsage: import("./shared.js").NormalizedUsage | undefined;
   let sawEnd = false;
@@ -1733,20 +1777,21 @@ export function createUsageCollector(format: StreamFormat) {
     }
   }
 
+  function read(events: ParsedSSE[]) {
+    for (const { data } of events) {
+      try {
+        // Nothing follows [DONE], so it ends the input just like EOF does.
+        collect(data === "[DONE]" ? parser.finish() : parser.parse(JSON.parse(data)));
+      } catch {}
+    }
+  }
+
   return {
     push(sseText: string) {
-      for (const { data } of sseParser.push(sseText)) {
-        try {
-          collect(parser.parse(JSON.parse(data)));
-        } catch {}
-      }
+      read(sseParser.push(sseText));
     },
     finish() {
-      for (const { data } of sseParser.flush()) {
-        try {
-          collect(parser.parse(JSON.parse(data)));
-        } catch {}
-      }
+      read(sseParser.flush());
       collect(parser.finish());
       return latestUsage;
     },
@@ -1763,6 +1808,14 @@ export function createUsageCollector(format: StreamFormat) {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+function normalizeStreamError(error: unknown): NormalizedStreamError {
+  const details = typeof error === "string" ? { message: error } : (error ?? {}) as { type?: unknown; code?: unknown; message?: unknown };
+  return {
+    type: String(details.type ?? details.code ?? "server_error"),
+    message: typeof details.message === "string" && details.message ? details.message : "Upstream stream reported an error",
+  };
+}
 
 function normalizeChatFinishReason(reason: string | null): "stop" | "length" | "tool_calls" | "content_filter" | null {
   if (reason === "tool_use" || reason === "tool_calls") return "tool_calls";

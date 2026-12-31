@@ -203,6 +203,13 @@ Anthropic content blocks that may still error outside `_tool_result` handling in
 | OpenAI Responses | `message` (with `url_citation` annotations), `web_search_call`, `function_call`, `custom_tool_call`, and `reasoning` output items are normalized. A blank acknowledgement message (whitespace-only text) ahead of other output is dropped. MCP namespace tool calls are folded to qualified names during normalization, including streamed output items, and split back when denormalizing to Responses. Other output item types are currently ignored, not errored. |
 | Anthropic Messages | `text` (with web search `citations`), `thinking`, `redacted_thinking`, `tool_use`, `server_tool_use`, and web search `server_tool_use` / `web_search_tool_result` pairs are normalized. Other response content blocks are currently ignored, not errored. |
 
+### Stream end and errors
+
+| Topic | Behavior |
+| --- | --- |
+| End of stream | The gateway closes a stream itself after the upstream protocol's last event: `[DONE]` (Chat), `response.completed` / `response.incomplete` (Responses), `message_stop` (Anthropic). An upstream that never sends it ends at EOF. A successful stream converted to Chat ends with `[DONE]`. |
+| Error after the stream started | An Anthropic `error` event, a Responses `response.failed` or `error` event, or a Chat `{"error": ...}` chunk is converted to the client's own form: Chat `{"error": {message, type}}` without `[DONE]`, Responses `response.failed`, Anthropic `error`. No finish reason is sent, and the request counts as a failure of the model. |
+
 ## Web Search
 
 Native web search converts between Responses and Anthropic in `src/converters/web-search.ts`. Background and live-test results: `docs/web-search-conversion-research.md`. Each side's search history holds state only its own upstream can verify, so a search is replayed exactly only to the protocol that ran it; elsewhere it degrades.
