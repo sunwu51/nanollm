@@ -51,6 +51,7 @@ function mockRounds(rounds: Json[][], usage = { input_tokens: 10, output_tokens:
       send({ type: "content_block_stop", index });
     });
     send({ type: "message_delta", delta: { stop_reason: message.stop_reason }, usage: { output_tokens: usage.output_tokens } });
+    if (!last && pauseTerminal !== "stop") send({ type: "message_delta", delta: {}, usage: { output_tokens: usage.output_tokens + 1 } });
     if (last || pauseTerminal === "stop") send({ type: "message_stop" });
     else if (pauseTerminal === "error") send({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
     res.end();
@@ -254,13 +255,13 @@ test("a paused stream waits for the complete message_stop frame before resuming"
   assert.equal(events[0].usage.output_tokens, 9);
 });
 
-test("a truncated terminal frame at EOF does not resume the paused turn", async () => {
+test("truncated message_stop JSON at EOF does not resume the paused turn", async () => {
   const encoder = new TextEncoder();
   let resumed = 0;
   const first = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" } })));
-      controller.enqueue(encoder.encode(formatSSE({ type: "message_stop" }).slice(0, -1)));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_stop" }).trimEnd().slice(0, -1)));
       controller.close();
     },
   });
@@ -327,4 +328,60 @@ test("a completed pause at the continuation limit preserves its final events", a
     assert.fail("must not resume at the continuation limit");
   }, 0);
   assert.deepEqual(sseEvents(await readText(stream)), [pause, stop]);
+});
+
+test("usage-only deltas during a pending pause are held and update cumulative usage", async () => {
+  const encoder = new TextEncoder();
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { input_tokens: 10, output_tokens: 4 } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: {}, usage: { output_tokens: 6 } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: null }, usage: { output_tokens: 8 } })));
+      controller.enqueue(encoder.encode(formatSSE({ type: "message_stop" })));
+      controller.close();
+    },
+  });
+  let resumed = 0;
+  const stream = continuePausedAnthropicStream(first, async () => {
+    resumed++;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 12, output_tokens: 5 } }) + formatSSE({ type: "message_stop" })));
+        controller.close();
+      },
+    });
+  });
+  const events = sseEvents(await readText(stream));
+  assert.equal(resumed, 1);
+  assert.deepEqual(events, [
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 22, output_tokens: 13 } },
+    { type: "message_stop" },
+  ]);
+});
+
+test("a complete message_stop JSON at clean EOF is accepted without the final blank line", async () => {
+  const encoder = new TextEncoder();
+  const pause = formatSSE({ type: "message_delta", delta: { stop_reason: "pause_turn" }, usage: { output_tokens: 4 } });
+  const stop = formatSSE({ type: "message_stop" });
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(pause + stop.slice(0, -1)));
+      controller.close();
+    },
+  });
+  let resumed = 0;
+  const stream = continuePausedAnthropicStream(first, async () => {
+    resumed++;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(formatSSE({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }) + stop));
+        controller.close();
+      },
+    });
+  });
+  assert.deepEqual(sseEvents(await readText(stream)), [
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 9 } },
+    { type: "message_stop" },
+  ]);
+  assert.equal(resumed, 1);
 });

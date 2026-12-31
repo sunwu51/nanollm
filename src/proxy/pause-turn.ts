@@ -109,7 +109,7 @@ export function continuePausedAnthropicStream(
   let pendingPause: { event: Json; sseEvent?: string } | undefined;
   const turn = new TurnAccumulator();
 
-  async function process(raw: { event?: string; data: string }, completeFrame: boolean): Promise<string[]> {
+  async function process(raw: { event?: string; data: string }): Promise<string[]> {
     let event: Json;
     try {
       event = JSON.parse(raw.data);
@@ -126,6 +126,16 @@ export function continuePausedAnthropicStream(
         turn.apply(event);
         return [formatSSE({ ...event, index: event.index + offset }, raw.event)];
       case "message_delta": {
+        if (pendingPause) {
+          // Additional deltas belong to this same round; usage is cumulative, not additive.
+          const held = pendingPause.event;
+          pendingPause.event = {
+            ...held,
+            delta: { ...held.delta, ...event.delta, stop_reason: "pause_turn" },
+            usage: event.usage == null ? held.usage : { ...held.usage, ...event.usage },
+          };
+          return [];
+        }
         if (event.delta?.stop_reason === "pause_turn") {
           // A pause is not successful until the round's terminal SSE frame arrives.
           pendingPause = { event, sseEvent: raw.event };
@@ -135,9 +145,7 @@ export function continuePausedAnthropicStream(
       }
       case "message_stop": {
         if (!pendingPause) return [formatSSE(event, raw.event)];
-        // SSEParser.flush() is tolerant of an unfinished final frame at EOF.
-        // That must not authorize a new upstream request.
-        if (!completeFrame) throw new Error("Anthropic pause_turn stream ended before complete message_stop");
+        // A parsed message_stop at clean EOF is valid under SSEParser.flush() compatibility rules.
         const pause = pendingPause;
         pendingPause = undefined;
         if (continuations >= maxContinuations) {
@@ -176,7 +184,7 @@ export function continuePausedAnthropicStream(
           const events = done ? parser.flush() : parser.push(decoder.decode(value, { stream: true }));
           let enqueued = false;
           for (const raw of events) {
-            for (const chunk of await process(raw, !done)) {
+            for (const chunk of await process(raw)) {
               controller.enqueue(encoder.encode(chunk));
               enqueued = true;
             }
