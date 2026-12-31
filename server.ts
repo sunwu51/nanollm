@@ -1170,6 +1170,17 @@ function buildManagedStream(
     failureTimer = setTimeout(() => void reader.cancel("upstream error received").catch(() => {}), FAILED_STREAM_GRACE_MS);
   }
 
+  /**
+   * The client already has the error event in its own protocol. Erroring the stream could discard that
+   * event before it is sent, so it closes normally, even when the upstream connection broke afterwards.
+   */
+  function closeAfterUpstreamError(controller: ReadableStreamDefaultController<Uint8Array>) {
+    settleFailure();
+    finalizeRecord();
+    console.error(orange(withRequestId(`[HTTP STREAM ERROR] path=${path} duration=${Date.now() - started}ms (upstream reported an error)`)));
+    controller.close();
+  }
+
   function finalizeRecord() {
     if (recordFinalized) return;
     recordFinalized = true;
@@ -1236,15 +1247,7 @@ function buildManagedStream(
             }
             if (options.cacheResponseItems) cacheResponseItems(outputItems);
             const usage = usageCollector.finish();
-            if (usageCollector.hasFailed()) {
-              // The client already has the error event in its own protocol. Erroring the stream here
-              // could discard that event before it is sent, so it closes normally.
-              settleFailure();
-              finalizeRecord();
-              console.error(orange(withRequestId(`[HTTP STREAM ERROR] path=${path} duration=${Date.now() - started}ms (upstream reported an error)`)));
-              controller.close();
-              return;
-            }
+            if (usageCollector.hasFailed()) return closeAfterUpstreamError(controller);
             settleSuccess(usage);
             finalizeRecord();
             console.log(withRequestId(`[HTTP STREAM END] path=${path} duration=${Date.now() - started}ms`));
@@ -1280,6 +1283,7 @@ function buildManagedStream(
           }
           return;
         }
+        if (usageCollector.hasFailed()) return closeAfterUpstreamError(controller);
         settleFailure();
         finalizeRecord();
         console.error(orange(withRequestId(`[HTTP STREAM ERROR] path=${path} duration=${Date.now() - started}ms`)), error);

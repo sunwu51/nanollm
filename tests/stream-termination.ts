@@ -133,7 +133,7 @@ test("a chat stream is complete only after the whole [DONE] frame", () => {
 
 test("the gateway delivers [DONE] and mid-stream errors, and counts the errors as failures", { timeout: 90000 }, async t => {
   // Each event is a separate network write. "open" streams stay open, so the gateway has to close them by itself.
-  const scripts: Record<string, { provider: Format; chunks: string[]; open?: boolean }> = {
+  const scripts: Record<string, { provider: Format; chunks: string[]; open?: boolean; reset?: boolean }> = {
     "claude-ok": { provider: "anthropic", chunks: COMPLETED["anthropic"], open: true },
     "chat-ok": { provider: "openai-chat", chunks: COMPLETED["openai-chat"], open: true },
     "chat-no-done": { provider: "openai-chat", chunks: COMPLETED["openai-chat"].slice(0, -1) },
@@ -141,12 +141,15 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
     "responses-error": { provider: "openai-responses", chunks: FAILED["openai-responses"] },
     "claude-late-error": { provider: "anthropic", chunks: FAILED_LATE["anthropic"], open: true },
     "chat-late-error": { provider: "openai-chat", chunks: FAILED_LATE["openai-chat"] },
+    "claude-error-reset": { provider: "anthropic", chunks: FAILED["anthropic"], open: true, reset: true },
     // Both error events of the Responses protocol, in separate writes.
     "responses-two-errors": { provider: "openai-responses", chunks: [...responsesStart, sse({ type: "error", code: "rate_limit_exceeded", message: "Slow down" }), FAILED["openai-responses"].at(-1)!], open: true },
   };
+  let resetUpstream: (() => void) | undefined;
   const upstream = http.createServer(async (req, res) => {
     let raw = ""; for await (const chunk of req) raw += chunk;
     const script = scripts[JSON.parse(raw).model];
+    if (script.reset) resetUpstream = () => res.destroy();
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const chunk of script.chunks) { res.write(chunk); await new Promise(resolve => setTimeout(resolve, 30)); }
     if (!script.open) res.end();
@@ -175,12 +178,13 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
     "openai-responses": ["/v1/responses", { input: "hi" }],
     "anthropic": ["/v1/messages", { max_tokens: 9, messages: [{ role: "user", content: "hi" }] }],
   };
-  const stream = async (model: string, format: Format) => {
+  const open = async (model: string, format: Format) => {
     const [path, body] = PATHS[format];
     const response = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, stream: true, ...body }), signal: AbortSignal.timeout(10000) });
     assert.equal(response.status, 200);
-    return response.text();
+    return response;
   };
+  const stream = async (model: string, format: Format) => (await open(model, format)).text();
 
   for (const model of ["claude-ok", "chat-ok"]) {
     const text = await stream(model, "openai-chat");
@@ -199,6 +203,16 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
 
   assertFailed("openai-responses", await stream("claude-late-error", "openai-responses"), "Overloaded");
   assertFailed("openai-responses", await stream("chat-late-error", "openai-responses"), "Provider disconnected");
+  // The upstream connection breaks once the client has the error event.
+  for (const format of ["openai-chat", "openai-responses", "anthropic"] as const) {
+    let text = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of (await open("claude-error-reset", format)).body!) {
+      text += decoder.decode(chunk, { stream: true });
+      if (text.includes("Overloaded")) resetUpstream?.();
+    }
+    assertFailed(format, text, "Overloaded");
+  }
   const both = await stream("responses-two-errors", "openai-responses");
   assert.deepEqual(events(both).map((event) => event.type), ["response.created", "error", "response.failed"]);
 
@@ -211,5 +225,6 @@ test("the gateway delivers [DONE] and mid-stream errors, and counts the errors a
   assert.deepEqual(totals("chat-ok"), [2, 2]);
   assert.deepEqual(totals("claude-error"), [3, 0]);
   assert.deepEqual(totals("responses-error"), [2, 0]);
+  assert.deepEqual(totals("claude-error-reset"), [3, 0]);
   for (const name of ["claude-late-error", "chat-late-error", "responses-two-errors"]) assert.deepEqual(totals(name), [1, 0], name);
 });

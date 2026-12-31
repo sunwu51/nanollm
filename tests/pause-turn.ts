@@ -390,3 +390,33 @@ test("a complete message_stop JSON at clean EOF is accepted without the final bl
   ]);
   assert.equal(resumed, 1);
 });
+
+test("usage counts every message_delta of every round once, wherever the pause reason is", async () => {
+  const encoder = new TextEncoder();
+  const delta = (stop_reason: string | undefined, usage: Json) => ({ type: "message_delta", delta: stop_reason ? { stop_reason } : {}, usage });
+  const source = (events: Json[]) => new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const event of [{ type: "message_start", message: { id: "m", model: "claude", usage: {} } }, ...events]) controller.enqueue(encoder.encode(formatSSE(event, event.type)));
+      controller.close();
+    },
+  });
+  const stop = { type: "message_stop" };
+  const paused = [delta(undefined, { input_tokens: 10, output_tokens: 3 }), delta("pause_turn", { output_tokens: 4 }), stop];
+  const finals = {
+    "one delta": [delta("end_turn", { input_tokens: 12, output_tokens: 5 }), stop],
+    "usage first": [delta(undefined, { input_tokens: 12, output_tokens: 2 }), delta("end_turn", { output_tokens: 5 }), stop],
+    "usage last": [delta("end_turn", { input_tokens: 12, output_tokens: 2 }), delta(undefined, { output_tokens: 5 }), stop],
+    "no message_stop": [delta(undefined, { input_tokens: 12, output_tokens: 2 }), delta("end_turn", { output_tokens: 5 })],
+  };
+  for (const [label, final] of Object.entries(finals)) {
+    const text = await readText(continuePausedAnthropicStream(source(paused), async () => source(final)));
+    for (const format of ["openai-chat", "openai-responses"] as const) {
+      const converter = createSSEConverter("anthropic", format);
+      const events = sseEvents([...converter.push(text), ...converter.flush()].join("").replace("data: [DONE]\n\n", ""));
+      const usages = events.map((event) => event.usage ?? event.response?.usage).filter(Boolean);
+      assert.equal(usages.length, 1, `${label}, ${format}`);
+      const { prompt_tokens, completion_tokens, input_tokens = prompt_tokens, output_tokens = completion_tokens, total_tokens } = usages[0];
+      assert.deepEqual([input_tokens, output_tokens, total_tokens], [22, 9, 31], `${label}, ${format}`);
+    }
+  }
+});
