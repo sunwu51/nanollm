@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { decodeReasoningCarrier, encodeReasoningCarrier } from "../src/converters/shared.js";
 import {
+  AnthropicStreamParser,
   createSSEConverter,
   createStreamConverter,
+  createUsageCollector,
+  formatSSE,
+  OpenAIChatStreamParser,
   ResponsesStreamParser,
   SSEParser,
   type NormalizedStreamEvent,
@@ -104,6 +108,36 @@ function anthropicMessage(contentEvents: Event[]): Event[] {
 }
 
 export function runReasoningStreamTests(run: (name: string, fn: () => void) => void): void {
+  run("Anthropic usage is available at message_delta but passthrough waits for message_stop", () => {
+    const [start, delta, stop] = anthropicMessage([]).map(event => formatSSE(event, event.type));
+    for (let cut = 0; cut < stop.length; cut++) {
+      const collector = createUsageCollector("anthropic");
+      collector.push(start + delta + stop.slice(0, cut));
+      assert.equal(collector.getLatestUsage()?.outputTokens, 1);
+      assert.equal(collector.hasCompleted(), false, `premature close at offset ${cut}`);
+      collector.push(stop.slice(cut));
+      assert.equal(collector.hasCompleted(), true);
+      assert.equal(collector.finish()?.outputTokens, 1);
+    }
+  });
+
+  run("stream parsers report termination at the last protocol event, with a single end event", () => {
+    const [start, delta, stop] = anthropicMessage([]);
+    const chatChunk = { id: "chat", model: "m", created: 0, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] };
+    const cases = [
+      { parser: new AnthropicStreamParser(), events: [start, delta, stop], endAt: 1, terminatedAt: 2 },
+      { parser: new OpenAIChatStreamParser(), events: [chatChunk, { ...chatChunk, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }], endAt: 1, terminatedAt: 1 },
+      { parser: new ResponsesStreamParser(), events: [{ type: "response.in_progress" }, completed([])], endAt: 1, terminatedAt: 1 },
+    ];
+    for (const { parser, events, endAt, terminatedAt } of cases) {
+      events.forEach((event, index) => {
+        const ends = parser.parse(event as any).filter((out) => out.type === "end").length;
+        assert.equal(ends, index === endAt ? 1 : 0, `${parser.constructor.name} end at ${index}`);
+        assert.equal(parser.terminated, index >= terminatedAt, `${parser.constructor.name} terminated at ${index}`);
+      });
+    }
+  });
+
   run("reasoning streams recover raw or summary text from terminal-only response.completed", () => {
     for (const source of ["content", "summary"] as const) {
       const item = reasoning({ [source]: [{ type: source === "content" ? "reasoning_text" : "summary_text", text: "Terminal plan." }] });
