@@ -106,9 +106,10 @@ export function continuePausedAnthropicStream(
   let segmentEnd = 0;
   let usage: unknown;
   let switched = false;
+  let pendingPause: { event: Json; sseEvent?: string } | undefined;
   const turn = new TurnAccumulator();
 
-  async function process(raw: { event?: string; data: string }): Promise<string[]> {
+  async function process(raw: { event?: string; data: string }, completeFrame: boolean): Promise<string[]> {
     let event: Json;
     try {
       event = JSON.parse(raw.data);
@@ -125,21 +126,41 @@ export function continuePausedAnthropicStream(
         turn.apply(event);
         return [formatSSE({ ...event, index: event.index + offset }, raw.event)];
       case "message_delta": {
-        if (event.delta?.stop_reason === "pause_turn" && continuations < maxContinuations) {
-          usage = sumUsage(usage, event.usage);
-          offset += segmentEnd;
-          segmentEnd = 0;
-          continuations += 1;
-          const content = turn.content();
-          turn.startSegment();
-          // Only message_stop is left in the paused round.
-          await reader.cancel().catch(() => {});
-          reader = (await resume(content)).getReader();
-          parser = new SSEParser();
-          switched = true;
+        if (event.delta?.stop_reason === "pause_turn") {
+          // A pause is not successful until the round's terminal SSE frame arrives.
+          pendingPause = { event, sseEvent: raw.event };
           return [];
         }
         return [formatSSE(usage === undefined ? event : { ...event, usage: sumUsage(usage, event.usage) }, raw.event)];
+      }
+      case "message_stop": {
+        if (!pendingPause) return [formatSSE(event, raw.event)];
+        // SSEParser.flush() is tolerant of an unfinished final frame at EOF.
+        // That must not authorize a new upstream request.
+        if (!completeFrame) throw new Error("Anthropic pause_turn stream ended before complete message_stop");
+        const pause = pendingPause;
+        pendingPause = undefined;
+        if (continuations >= maxContinuations) {
+          const finalDelta = usage === undefined ? pause.event : { ...pause.event, usage: sumUsage(usage, pause.event.usage) };
+          return [formatSSE(finalDelta, pause.sseEvent), formatSSE(event, raw.event)];
+        }
+        usage = sumUsage(usage, pause.event.usage);
+        offset += segmentEnd;
+        segmentEnd = 0;
+        continuations += 1;
+        const content = turn.content();
+        turn.startSegment();
+        await reader.cancel().catch(() => {});
+        reader = (await resume(content)).getReader();
+        parser = new SSEParser();
+        switched = true;
+        return [];
+      }
+      case "error": {
+        if (pendingPause) {
+          throw new Error(`Anthropic pause_turn stream error: ${event.error?.type ?? "unknown_error"}: ${event.error?.message ?? "Upstream error"}`);
+        }
+        return [formatSSE(event, raw.event)];
       }
       default:
         return [formatSSE(event, raw.event)];
@@ -155,7 +176,7 @@ export function continuePausedAnthropicStream(
           const events = done ? parser.flush() : parser.push(decoder.decode(value, { stream: true }));
           let enqueued = false;
           for (const raw of events) {
-            for (const chunk of await process(raw)) {
+            for (const chunk of await process(raw, !done)) {
               controller.enqueue(encoder.encode(chunk));
               enqueued = true;
             }
@@ -163,12 +184,14 @@ export function continuePausedAnthropicStream(
             if (switched) break;
           }
           if (done && !switched) {
+            if (pendingPause) throw new Error("Anthropic pause_turn stream ended before complete message_stop");
             controller.close();
             return;
           }
           if (enqueued) return;
         }
       } catch (error) {
+        void reader.cancel(error).catch(() => {});
         controller.error(error);
       }
     },
