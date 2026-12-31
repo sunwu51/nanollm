@@ -3,6 +3,8 @@ import { decodeReasoningCarrier, encodeReasoningCarrier } from "../src/converter
 import {
   createSSEConverter,
   createStreamConverter,
+  createUsageCollector,
+  formatSSE,
   ResponsesStreamParser,
   SSEParser,
   type NormalizedStreamEvent,
@@ -104,6 +106,19 @@ function anthropicMessage(contentEvents: Event[]): Event[] {
 }
 
 export function runReasoningStreamTests(run: (name: string, fn: () => void) => void): void {
+  run("Anthropic usage is available at message_delta but passthrough waits for message_stop", () => {
+    const [start, delta, stop] = anthropicMessage([]).map(event => formatSSE(event, event.type));
+    for (let cut = 0; cut < stop.length; cut++) {
+      const collector = createUsageCollector("anthropic");
+      collector.push(start + delta + stop.slice(0, cut));
+      assert.equal(collector.getLatestUsage()?.outputTokens, 1);
+      assert.equal(collector.hasCompleted(), false, `premature close at offset ${cut}`);
+      collector.push(stop.slice(cut));
+      assert.equal(collector.hasCompleted(), true);
+      assert.equal(collector.finish()?.outputTokens, 1);
+    }
+  });
+
   run("reasoning streams recover raw or summary text from terminal-only response.completed", () => {
     for (const source of ["content", "summary"] as const) {
       const item = reasoning({ [source]: [{ type: source === "content" ? "reasoning_text" : "summary_text", text: "Terminal plan." }] });
