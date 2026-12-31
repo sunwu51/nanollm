@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { decodeReasoningCarrier, encodeReasoningCarrier } from "../src/converters/shared.js";
 import {
+  AnthropicStreamParser,
   createSSEConverter,
   createStreamConverter,
   createUsageCollector,
   formatSSE,
+  OpenAIChatStreamParser,
   ResponsesStreamParser,
   SSEParser,
   type NormalizedStreamEvent,
@@ -116,6 +118,23 @@ export function runReasoningStreamTests(run: (name: string, fn: () => void) => v
       collector.push(stop.slice(cut));
       assert.equal(collector.hasCompleted(), true);
       assert.equal(collector.finish()?.outputTokens, 1);
+    }
+  });
+
+  run("stream parsers report termination at the last protocol event, with a single end event", () => {
+    const [start, delta, stop] = anthropicMessage([]);
+    const chatChunk = { id: "chat", model: "m", created: 0, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] };
+    const cases = [
+      { parser: new AnthropicStreamParser(), events: [start, delta, stop], endAt: 1, terminatedAt: 2 },
+      { parser: new OpenAIChatStreamParser(), events: [chatChunk, { ...chatChunk, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }], endAt: 1, terminatedAt: 1 },
+      { parser: new ResponsesStreamParser(), events: [{ type: "response.in_progress" }, completed([])], endAt: 1, terminatedAt: 1 },
+    ];
+    for (const { parser, events, endAt, terminatedAt } of cases) {
+      events.forEach((event, index) => {
+        const ends = parser.parse(event as any).filter((out) => out.type === "end").length;
+        assert.equal(ends, index === endAt ? 1 : 0, `${parser.constructor.name} end at ${index}`);
+        assert.equal(parser.terminated, index >= terminatedAt, `${parser.constructor.name} terminated at ${index}`);
+      });
     }
   });
 
