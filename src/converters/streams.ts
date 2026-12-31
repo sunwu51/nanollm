@@ -136,6 +136,11 @@ export function formatDone(): string {
 // ─── Parser Interface ────────────────────────────────────────────────────────
 
 interface StreamParser {
+  /**
+   * The source protocol has sent its last event, so the stream can be closed. This can be later than
+   * the normalized `end` event, which is emitted as soon as the finish reason and usage are known.
+   */
+  readonly terminated: boolean;
   parse(event: unknown): NormalizedStreamEvent[];
   finish(): NormalizedStreamEvent[];
 }
@@ -158,6 +163,11 @@ export class OpenAIChatStreamParser implements StreamParser {
   private closedToolCalls = new Set<number>();
   private nextIndex = 0;
   private pendingFinishReason: string | null = null;
+
+  // SSEParser drops [DONE] before it gets here, so the usage chunk counts as the last event.
+  get terminated() {
+    return this.ended;
+  }
 
   private closeOpenBlocks(out: NormalizedStreamEvent[]) {
     for (const idx of this.openContentBlocks) {
@@ -301,6 +311,10 @@ export class ResponsesStreamParser implements StreamParser {
   // web_search_call output index -> normalized block index, and the ones already finished.
   private searchBlocks = new Map<number, number>();
   private finishedSearches = new Set<number>();
+
+  get terminated() {
+    return this.ended;
+  }
 
   parse(event: ResponseStreamEvent): NormalizedStreamEvent[] {
     const out: NormalizedStreamEvent[] = [];
@@ -673,6 +687,11 @@ export class AnthropicStreamParser implements StreamParser {
   private searchIds = new Set<string>();
   private searchBlockIndexes = new Map<string, number>();
   private unresolvedSearches = new Set<string>();
+  private stopped = false;
+
+  get terminated() {
+    return this.stopped;
+  }
 
   parse(event: RawMessageStreamEvent): NormalizedStreamEvent[] {
     const out: NormalizedStreamEvent[] = [];
@@ -763,6 +782,11 @@ export class AnthropicStreamParser implements StreamParser {
         });
         break;
       }
+
+      // message_delta already produced the end event; this only marks the stream as over.
+      case "message_stop":
+        this.stopped = true;
+        break;
     }
 
     return out;
@@ -1693,7 +1717,6 @@ export function createUsageCollector(format: StreamFormat) {
   let latestUsage: import("./shared.js").NormalizedUsage | undefined;
   let sawEnd = false;
   let sawError = false;
-  let sawMessageStop = false;
 
   function collect(events: NormalizedStreamEvent[]) {
     for (const event of events) {
@@ -1714,10 +1737,7 @@ export function createUsageCollector(format: StreamFormat) {
     push(sseText: string) {
       for (const { data } of sseParser.push(sseText)) {
         try {
-          const event = JSON.parse(data);
-          // Anthropic reports usage in message_delta, but the next read can still carry message_stop.
-          if (format === "anthropic" && sawEnd && event?.type === "message_stop") sawMessageStop = true;
-          collect(parser.parse(event));
+          collect(parser.parse(JSON.parse(data)));
         } catch {}
       }
     },
@@ -1731,7 +1751,7 @@ export function createUsageCollector(format: StreamFormat) {
       return latestUsage;
     },
     hasCompleted() {
-      return sawEnd && !sawError && (format !== "anthropic" || sawMessageStop);
+      return sawEnd && !sawError && parser.terminated;
     },
     hasFailed() {
       return sawError;
