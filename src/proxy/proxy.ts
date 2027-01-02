@@ -24,6 +24,7 @@ import {
   setRecordedAttemptResponseMeta,
 } from "../storage/record.js";
 import { runInNewContext } from "node:vm";
+import { evaluateBodyExpression } from "./body-expression.js";
 import { randomUUID } from "node:crypto";
 import { Agent, ProxyAgent, fetch as undiciFetch, type Dispatcher, type RequestInit as UndiciRequestInit } from "undici";
 import { resolveEnvProxy } from "../core/env-proxy.js";
@@ -168,37 +169,21 @@ function applyModelBodyOverrides(config: ModelConfig, body: unknown): unknown {
   return deepMerge(body, config.body);
 }
 
-function applyModelBodyExpression(config: ModelConfig, body: unknown): unknown {
+async function applyModelBodyExpression(config: ModelConfig, body: unknown, signal?: AbortSignal): Promise<unknown> {
   if (!config.bodyExpression) return body;
-
   let result: unknown;
   try {
-    result = runInNewContext(`(${config.bodyExpression})`, {
-      body,
-      console,
-      Date,
-      JSON,
-      Math,
-      structuredClone,
-    }, {
-      filename: `bodyExpression:${config.name}`,
-      timeout: 1000,
-    });
+    result = await evaluateBodyExpression(config.bodyExpression, body, config.name, { signal });
   } catch (error) {
-    throw new Error(`Model '${config.name}' bodyExpression failed: ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : isPlainObject(error) && typeof error.message === "string" ? error.message : String(error);
+    throw new Error("Model '" + config.name + "' bodyExpression failed: " + message);
   }
-
-  if (result === undefined) {
-    throw new Error(`Model '${config.name}' bodyExpression returned undefined`);
-  }
-  if (result && typeof (result as { then?: unknown }).then === "function") {
-    throw new Error(`Model '${config.name}' bodyExpression must return synchronously`);
-  }
+  if (result === undefined) throw new Error("Model '" + config.name + "' bodyExpression returned undefined");
   return result;
 }
 
-function applyModelBodyTransforms(config: ModelConfig, body: unknown): unknown {
-  return applyModelBodyExpression(config, applyModelBodyOverrides(config, body));
+export async function applyModelBodyTransforms(config: ModelConfig, body: unknown, signal?: AbortSignal): Promise<unknown> {
+  return applyModelBodyExpression(config, applyModelBodyOverrides(config, body), signal);
 }
 
 function toReadonlyHeaderRecord(headers: Headers): Readonly<Record<string, string>> {
@@ -400,8 +385,8 @@ function degradeSynthesizedWebSearchHistory(config: ModelConfig, body: unknown):
   return body;
 }
 
-function preparePassthroughBody(config: ModelConfig, rawBody: Record<string, unknown>, stream: boolean): unknown {
-  const body = degradeSynthesizedWebSearchHistory(config, applyModelBodyTransforms(config, { ...rawBody, model: config.model, stream }));
+async function preparePassthroughBody(config: ModelConfig, rawBody: Record<string, unknown>, stream: boolean, signal?: AbortSignal): Promise<unknown> {
+  const body = degradeSynthesizedWebSearchHistory(config, await applyModelBodyTransforms(config, { ...rawBody, model: config.model, stream }, signal));
   return stripOpenAIResponsesUnstoredItemIds(config, applyReasoningHistoryRules(config, restoreNanollmReasoningCarriers(config, body)));
 }
 
@@ -414,7 +399,7 @@ function isMultipartContentType(headers: Headers): boolean {
   return headers.get("content-type")?.toLowerCase().includes("multipart/form-data") ?? false;
 }
 
-function prepareRawJsonBody(config: ModelConfig, body: BodyInit): { body: BodyInit; recordedRequestBody: unknown } | undefined {
+async function prepareRawJsonBody(config: ModelConfig, body: BodyInit, signal?: AbortSignal): Promise<{ body: BodyInit; recordedRequestBody: unknown } | undefined> {
   if (typeof body !== "string" && !(body instanceof Uint8Array)) return undefined;
 
   const text = typeof body === "string" ? body : new TextDecoder().decode(body);
@@ -426,7 +411,7 @@ function prepareRawJsonBody(config: ModelConfig, body: BodyInit): { body: BodyIn
   }
 
   if (!isPlainObject(rawBody)) return undefined;
-  const transformedBody = applyModelBodyTransforms(config, { ...rawBody, model: config.model });
+  const transformedBody = await applyModelBodyTransforms(config, { ...rawBody, model: config.model }, signal);
   return {
     body: JSON.stringify(transformedBody),
     recordedRequestBody: transformedBody,
@@ -470,9 +455,10 @@ async function prepareRawBody(
   body: BodyInit,
   incomingHeaders: Headers,
   recordedRequestBody: unknown,
+  signal?: AbortSignal,
 ): Promise<{ body: BodyInit; recordedRequestBody: unknown } | undefined> {
   if (isJsonContentType(incomingHeaders)) {
-    return prepareRawJsonBody(config, body);
+    return prepareRawJsonBody(config, body, signal);
   }
   if (isMultipartContentType(incomingHeaders)) {
     return prepareRawMultipartBody(config, body, incomingHeaders, recordedRequestBody);
@@ -986,7 +972,7 @@ export async function passthroughRawRequest(
   if (config.subscription_provider) await ensureSubscriptionCredential(config.subscription_provider);
   const url = getUpstreamURLForPath(config, options?.imageOperation);
   const headers = getRawForwardHeaders(config, incomingHeaders, options);
-  const preparedBody = await prepareRawBody(config, body, incomingHeaders, options?.recordedRequestBody);
+  const preparedBody = await prepareRawBody(config, body, incomingHeaders, options?.recordedRequestBody, options?.signal);
   const upstreamBody = preparedBody?.body ?? body;
   const recordedRequestBody = preparedBody?.recordedRequestBody ?? options?.recordedRequestBody;
   const { response, timing } = await upstreamFetchToUrl(
@@ -1078,7 +1064,7 @@ export async function passthroughRequest(
   rawBody: Record<string, unknown>,
   options?: UpstreamRequestOptions,
 ): Promise<{ json: unknown; timing: UpstreamTiming; usage?: NormalizedUsage }> {
-  const body = preparePassthroughBody(config, rawBody, false);
+  const body = await preparePassthroughBody(config, rawBody, false, options?.signal);
   const { response, timing } = await upstreamFetchRetryingThinking(config, body, false, options, undefined, rewroteAnthropicHistory(config, rawBody));
   const json = await readNonStreamUpstreamJson(config, response, options);
   const usage = normalizeUsage((json as Record<string, unknown>)?.usage as Record<string, unknown> | undefined);
@@ -1090,7 +1076,7 @@ export async function passthroughStreamRequest(
   rawBody: Record<string, unknown>,
   options?: UpstreamRequestOptions,
 ): Promise<{ body: ReadableStream<Uint8Array>; headers: Headers; timing: UpstreamTiming }> {
-  const body = preparePassthroughBody(config, rawBody, true);
+  const body = await preparePassthroughBody(config, rawBody, true, options?.signal);
   const { response, timing } = await upstreamFetchRetryingThinking(config, body, true, options, undefined, rewroteAnthropicHistory(config, rawBody));
   if (!response.body) throw new Error("Upstream returned no streaming body");
   const validatedBody = await validateStreamContent(response.body, { attemptIndex: options?.attemptIndex ?? 0, config, headers: response.headers });
@@ -1108,7 +1094,7 @@ export async function forwardRequest(
   normalized.model = config.model;
   normalized.image = config.image ?? true;
 
-  const converted = applyReasoningHistoryRules(config, applyModelBodyTransforms(config, applyOpenAIDefaults(config.provider, denormalizeRequest(config, normalized))));
+  const converted = applyReasoningHistoryRules(config, await applyModelBodyTransforms(config, applyOpenAIDefaults(config.provider, denormalizeRequest(config, normalized)), options?.signal));
   const cacheKey = normalized.sourceFormat === "openai-chat" || normalized.sourceFormat === "openai-responses" ? normalized.promptCacheKey : undefined;
   // A converted request's history was rebuilt by nanollm, so a rejected thinking binding is retried.
   const { response, timing, body } = await upstreamFetchRetryingThinking(config, converted, false, options, cacheKey, normalized.sourceFormat !== "anthropic");
@@ -1136,7 +1122,7 @@ export async function forwardStreamRequest(
   normalized.model = config.model;
   normalized.image = config.image ?? true;
 
-  const converted = applyReasoningHistoryRules(config, applyModelBodyTransforms(config, applyOpenAIDefaults(config.provider, denormalizeRequest(config, normalized))));
+  const converted = applyReasoningHistoryRules(config, await applyModelBodyTransforms(config, applyOpenAIDefaults(config.provider, denormalizeRequest(config, normalized)), options?.signal));
   const cacheKey = normalized.sourceFormat === "openai-chat" || normalized.sourceFormat === "openai-responses" ? normalized.promptCacheKey : undefined;
   const { response, timing, body } = await upstreamFetchRetryingThinking(config, converted, true, options, cacheKey, normalized.sourceFormat !== "anthropic");
   if (!response.body) throw new Error("Upstream returned no streaming body");

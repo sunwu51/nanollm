@@ -330,7 +330,9 @@ tokens:
 
 ### Dynamic request body expression
 
-`models[*].body_expression` rewrites the final request body before it is sent upstream. The expression receives `body` and must synchronously return the new body. The `body` deep merge is applied first, then `body_expression`. The legacy `bodyExpression` field is still accepted.
+`models[*].body_expression` rewrites the final request body before it is sent upstream. The expression receives `body` and may return the new body synchronously or a Promise (e.g. an async IIFE). The `body` deep merge is applied first, then `body_expression`. The legacy `bodyExpression` field is still accepted.
+
+Asynchronous expressions can use `await fetch(url, options)`. The synchronous JS execution limit is 1 second per VM evaluation, and the entire asynchronous transform has a 5 second wall-clock budget; outstanding fetches are cancelled on timeout or client abort. The opt-in helper `secret('NAME')` reads only `NANOLLM_EXPRESSION_NAME` from the server environment. For optional lookups, handle errors inside the expression and return the original body. Browser preview supports Promises but disables real fetch and server secrets. Response expressions and record rules remain synchronous.
 
 ```yaml
 models:
