@@ -534,7 +534,7 @@ export function runWebSearchTests(run: (name: string, fn: () => void) => void): 
       usage: { input_tokens: 5, output_tokens: 7, total_tokens: 12 },
     } as any);
     assert.equal(chat.choices[0].message.tool_calls, null);
-    assert.match(String((chat.choices[0].message.content as Json[])[0].text), /^Francis Halzen won\./);
+    assert.match(String(chat.choices[0].message.content), /^Francis Halzen won\./);
   });
 
   run("a blank acknowledgement message ahead of other output is dropped", () => {

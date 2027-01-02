@@ -13,6 +13,7 @@ import {
 } from "../converters/requests.js";
 import {
   normalizeOpenAIChatResponse,
+  normalizeChatCompletionTextContent,
   normalizeOpenAIResponsesResponse,
   normalizeAnthropicResponse,
 } from "../converters/responses.js";
@@ -1066,7 +1067,8 @@ export async function passthroughRequest(
 ): Promise<{ json: unknown; timing: UpstreamTiming; usage?: NormalizedUsage }> {
   const body = await preparePassthroughBody(config, rawBody, false, options?.signal);
   const { response, timing } = await upstreamFetchRetryingThinking(config, body, false, options, undefined, rewroteAnthropicHistory(config, rawBody));
-  const json = await readNonStreamUpstreamJson(config, response, options);
+  const raw = await readNonStreamUpstreamJson(config, response, options);
+  const json = config.provider === "openai-chat" ? normalizeChatCompletionTextContent(raw) : raw;
   const usage = normalizeUsage((json as Record<string, unknown>)?.usage as Record<string, unknown> | undefined);
   return { json, timing, usage };
 }

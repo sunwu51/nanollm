@@ -220,8 +220,32 @@ export function normalizeAnthropicResponse(response: AnthropicMessagesResponse):
   };
 }
 
+/** Flatten only bare text blocks; never discard non-text parts or extension metadata. */
+function flattenPureTextBlocks(content: unknown): string | undefined {
+  if (!Array.isArray(content) || content.length === 0) return undefined;
+  if (!content.every(part => part !== null && typeof part === "object" &&
+    part.type === "text" && typeof part.text === "string" &&
+    Object.keys(part).every(key => key === "type" || key === "text"))) return undefined;
+  return content.map(part => part.text).join("");
+}
+
+/** Normalize compatible upstreams to the standard Chat Completions text response shape. */
+export function normalizeChatCompletionTextContent(response: unknown): unknown {
+  if (!response || typeof response !== "object" || !("choices" in response) || !Array.isArray(response.choices)) return response;
+  let changed = false;
+  const choices = response.choices.map(choice => {
+    const content = flattenPureTextBlocks(choice?.message?.content);
+    if (content === undefined) return choice;
+    changed = true;
+    return { ...choice, message: { ...choice.message, content } };
+  });
+  return changed ? { ...response, choices } : response;
+}
+
 export function denormalizeToOpenAIChatResponse(response: NormalizedResponse): OpenAIChatResponse {
   const visibleParts = response.message.parts.filter((part) => part.type === "text" || part.type === "refusal");
+  const blocks: OpenAIChatResponse["choices"][number]["message"]["content"] = visibleParts.length === 0 ? null :
+    visibleParts.map((part) => part.type === "text" ? { type: "text", text: part.text } : { type: "refusal", refusal: part.text });
   const thinking = response.message.parts.filter((part) => part.type === "thinking").map((part) => part.thinking).join("\n");
   const toolCalls = response.message.toolCalls?.map<import("./shared.js").ChatCompletionMessageToolCall>((toolCall) =>
     toolCall.kind === "function"
@@ -240,7 +264,7 @@ export function denormalizeToOpenAIChatResponse(response: NormalizedResponse): O
         logprobs: null,
         message: {
           role: "assistant",
-          content: visibleParts.length === 0 ? null : visibleParts.map((part) => (part.type === "text" ? { type: "text", text: part.text } : { type: "refusal", refusal: part.text })),
+          content: flattenPureTextBlocks(blocks) ?? blocks,
           refusal: visibleParts.find((part) => part.type === "refusal")?.text ?? null,
           ...(thinking ? { thinking, reasoning: thinking, reasoning_content: thinking } : {}),
           tool_calls: toolCalls?.length ? toolCalls : null,
