@@ -345,7 +345,9 @@ tokens:
 
 ### 动态请求体表达式
 
-`models[*].body_expression` 可以在请求发往上游前动态改写最终 request body。表达式运行时会拿到变量 `body`，并且必须同步返回新的 body；执行顺序是先应用 `body` 深度合并，再执行 `body_expression`。旧字段 `bodyExpression` 仍兼容。
+`models[*].body_expression` 可以在请求发往上游前动态改写最终 request body。表达式运行时会拿到变量 `body`，可以同步返回新的 body，也支持返回 Promise（如 async IIFE）；执行顺序是先应用 `body` 深度合并，再执行 `body_expression`。旧字段 `bodyExpression` 仍兼容。
+
+异步表达式可使用 `await fetch(url, options)`。VM 单次执行上限 1 秒，整体异步执行上限 5 秒；超时或客户端取消会取消尚未完成的网络请求。通过 `secret('NAME')` 只读取服务端环境变量 `NANOLLM_EXPRESSION_NAME`。如果外部查询失败不应该影响主请求，请在表达式内 catch 并返回原 body。浏览器预览支持 Promise，但不进行真实 fetch 或读取服务端 secret。响应表达式与 record 规则仍保持同步。
 
 ```yaml
 models:

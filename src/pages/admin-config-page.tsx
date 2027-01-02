@@ -184,7 +184,7 @@ const zh = {
   modelProxyHelper: "可选。该模型调用上游时使用的 HTTP proxy，优先级最高；留空则依次回退到供应商 proxy、HTTPS_PROXY/HTTP_PROXY（NO_PROXY 中的主机直连）。",
   testExpression: "测试表达式",
   expressionTestNote: "在浏览器中使用当前未保存的表达式和示例 JSON 进行测试，不发送到服务器，也不会自动保存配置。",
-  expressionBrowserNote: "此转换在前端浏览器 Web Worker 中模拟运行，并非真实的 Node.js 环境，实际运行结果可能有所不同。",
+  expressionBrowserNote: "此转换在前端浏览器 Web Worker 中模拟运行，并非真实的 Node.js 环境，实际运行结果可能有所不同。预览不发起网络请求，也不读取服务端 secret。",
   expressionTimeout: "表达式运行超时（1 秒）",
   expressionWorkerError: "浏览器无法运行表达式测试",
   expressionSizeError: "测试输入或输出超过 1 MiB 限制",
@@ -200,7 +200,7 @@ const zh = {
   expressionRunning: "正在运行…",
   expressionSuccess: "运行成功",
   expressionJsonError: "请输入有效的 JSON",
-  bodyExpressionHelper: "可选。JS 表达式，变量 body 为最终上游请求体，需同步返回新的 body；留空表示不改写。",
+  bodyExpressionHelper: "可选。JS 表达式，变量 body 为最终上游请求体，可同步返回新的 body 或使用 async/await 与 fetch；留空表示不改写。",
   responseExpressionHelper: "可选。JS 表达式，变量 response 为上游 JSON/SSE 响应、headers 为只读的上游响应头，需返回新的 response；留空表示不改写。",
   noFallbackGroups: "还没有 fallback 分组，点击“添加分组”后可以为分组选择模型列表。",
   unnamedGroupN: "未命名分组 {n}",
@@ -428,7 +428,7 @@ const MESSAGES: Record<Lang, typeof zh> = {
     modelProxyHelper: "Optional. HTTP proxy for this model's upstream calls, with the highest priority; if empty, falls back to the provider proxy, then HTTPS_PROXY/HTTP_PROXY (hosts in NO_PROXY connect directly).",
     testExpression: "Test expression",
     expressionTestNote: "Tests the current unsaved expression against sample JSON in your browser. Nothing is sent to the server and the config is not saved.",
-    expressionBrowserNote: "This transformation is simulated in a frontend browser Web Worker, not the real Node.js environment. Actual runtime results may differ.",
+    expressionBrowserNote: "This transformation is simulated in a frontend browser Web Worker, not the real Node.js environment. Actual runtime results may differ. Network fetch and server secrets are disabled in preview.",
     expressionTimeout: "Expression timed out (1 second)",
     expressionWorkerError: "The browser could not run the expression test",
     expressionSizeError: "Test input or output exceeds the 1 MiB limit",
@@ -444,7 +444,7 @@ const MESSAGES: Record<Lang, typeof zh> = {
     expressionRunning: "Running…",
     expressionSuccess: "Expression completed",
     expressionJsonError: "Enter valid JSON",
-    bodyExpressionHelper: "Optional. A JS expression: body is the final upstream request body, and it must synchronously return the new body. Leave empty to keep it unchanged.",
+    bodyExpressionHelper: "Optional. A JS expression: body is the final upstream request body, and it can return the new body or a Promise (async/await and fetch supported). Leave empty to keep it unchanged.",
     responseExpressionHelper: "Optional. A JS expression: response is the upstream JSON/SSE response and headers the read-only upstream response headers. It must return the new response. Leave empty to keep it unchanged.",
     noFallbackGroups: "No fallback groups yet. Click “Add group”, then choose its models.",
     unnamedGroupN: "Unnamed group {n}",
@@ -1508,7 +1508,7 @@ const SCRIPT = /* js */ String.raw`
 
       // Runs only inside a disposable browser worker. This is a preview, not a security sandbox.
       function expressionTestWorker() {
-        self.onmessage = (event) => {
+        self.onmessage = async (event) => {
           try {
             const { kind, expression, input, headers, path } = event.data;
             const responseMode = kind === "response_expression";
@@ -1539,11 +1539,20 @@ const SCRIPT = /* js */ String.raw`
               self.postMessage({ skip: !!matched });
               return;
             }
-            const result = expression.trim()
-              ? new Function(responseMode ? "response" : "body", "headers", "return (" + expression + "\n);")(input, headerRecord)
-              : input;
+            let result = input;
+            if (expression.trim()) {
+              if (responseMode) {
+                result = new Function("response", "headers", "return (" + expression + "\n);")(input, headerRecord);
+                if (result && typeof result.then === "function") throw new Error("Expression must return synchronously");
+              } else {
+                const disabledFetch = () => Promise.reject(new Error("Network fetch is disabled in browser preview"));
+                const disabledSecret = () => undefined;
+                // Body-expression preview must not accidentally call a live external context service.
+                self.fetch = disabledFetch;
+                result = await new Function("body", "headers", "fetch", "secret", "return (" + expression + "\n);")(input, headerRecord, disabledFetch, disabledSecret);
+              }
+            }
             if (result === undefined) throw new Error("Expression returned undefined");
-            if (result && typeof result.then === "function") throw new Error("Expression must return synchronously");
             const output = JSON.stringify(result, null, 2);
             if (output === undefined) throw new Error("Expression result is not JSON serializable");
             if (new TextEncoder().encode(output).length > 1024 * 1024) {

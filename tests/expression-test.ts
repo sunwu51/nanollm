@@ -64,12 +64,19 @@ test("skip_when dialog offers request headers and path inputs", () => {
   assert.match(html, /payload\.skip \? T\.skipWhenMatched : T\.skipWhenNotMatched/);
 });
 
+test("browser preview supports asynchronous body expressions without network access", async () => {
+  assert.deepEqual(JSON.parse((await preview("(async()=>({...body, v: await Promise.resolve(2)}))()", {x:1})).output!), {x:1,v:2});
+  assert.match((await preview("fetch('https://example.invalid')")).error!, /disabled in browser preview/);
+  assert.match((await preview("Promise.resolve({})", {}, "response_expression")).error!, /must return synchronously/);
+  assert.deepEqual(JSON.parse((await preview("({hasSecret:!!secret('TEST')})")).output!), {hasSecret:false});
+});
+
 test("browser preview reports invalid expressions and non-JSON results", async () => {
   for (const [expression, expected] of [
     ["({", /Unexpected/],
     ["(() => { throw new Error('sample error') })()", /sample error/],
     ["undefined", /returned undefined/],
-    ["Promise.resolve({})", /must return synchronously/],
+    ["Promise.resolve(undefined)", /returned undefined/],
     ["() => {}", /not JSON serializable/],
     ["(() => { const a = {}; a.self = a; return a; })()", /circular/i],
   ] as const) assert.match((await preview(expression)).error!, expected);
